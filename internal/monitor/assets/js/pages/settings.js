@@ -171,6 +171,8 @@ function renderSettings(){
           <div class="settings-form">
             <div class="field"><label>Pool 监听地址</label><input id="setListenAddr" value="${esc(listener.address||'')}"></div>
             <div class="field"><label>Pool 端口</label><input id="setListenPort" type="number" value="${esc(listener.port||0)}"></div>
+            <div class="field"><label>Pool 用户名</label><input id="setListenUser" value="${esc(listener.username||'')}"></div>
+            <div class="field"><label>Pool 密码</label><input id="setListenPass" value="${esc(listener.password||'')}"></div>
             <div class="field"><label>Multi 地址</label><input id="setMultiAddr" value="${esc(multi.address||'')}"></div>
             <div class="field"><label>Multi 起始端口</label><input id="setMultiPort" type="number" value="${esc(multi.base_port||0)}"></div>
             <div class="field"><label>Multi 用户名</label><input id="setMultiUser" value="${esc(multi.username||'')}"></div>
@@ -380,7 +382,7 @@ async function saveSettings(){
     external_ip:qs('#setExternal').value.trim(),
     probe_target:qs('#setProbe').value.trim(),
     skip_cert_verify:qs('#setSkip').checked,
-    listener:{address:qs('#setListenAddr').value.trim(),port:Number(qs('#setListenPort').value)||0,username:currentListener.username||'',password:currentListener.password||''},
+    listener:{address:qs('#setListenAddr').value.trim(),port:Number(qs('#setListenPort').value)||0,username:qs('#setListenUser').value,password:qs('#setListenPass').value},
     multi_port:{address:qs('#setMultiAddr').value.trim(),base_port:Number(qs('#setMultiPort').value)||0,username:qs('#setMultiUser').value,password:qs('#setMultiPass').value},
     pool:{mode:qs('#setPoolMode').value.trim()||'rotate',failure_threshold:Number(qs('#setFail').value)||2,blacklist_duration:secondsDuration(qs('#setBlacklist').value,600),rotation_interval:secondsDuration(qs('#setRotateInterval').value,120)},
     management:{listen:qs('#setMgmtListen').value.trim(),password:currentMgmt.password||''},

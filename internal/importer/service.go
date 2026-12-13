@@ -80,6 +80,10 @@ type NodeRuntimeValidator interface {
 	ValidateNode(ctx context.Context, node config.NodeConfig) error
 }
 
+type NodeConfigProvider interface {
+	CurrentConfig() *config.Config
+}
+
 type Service struct {
 	store      *Store
 	tester     *NodeTester
@@ -144,6 +148,25 @@ func (s *Service) SetChainProfiles(profiles []proxychain.Profile) error {
 		return fmt.Errorf("node tester is unavailable")
 	}
 	return s.tester.SetChainProfiles(profiles)
+}
+
+func (s *Service) UpdateRuntimeConfig(cfg *config.Config) {
+	if s == nil || s.tester == nil || cfg == nil {
+		return
+	}
+	s.tester.UpdateRuntimeConfig(cfg)
+}
+
+func (s *Service) requiresNodePorts() bool {
+	provider, ok := s.nodeMgr.(NodeConfigProvider)
+	if !ok {
+		return true
+	}
+	cfg := provider.CurrentConfig()
+	if cfg == nil {
+		return true
+	}
+	return cfg.RequiresNodePorts()
 }
 
 func (s *Service) ChainProfiles() []proxychain.Profile {
@@ -1421,13 +1444,14 @@ func (s *Service) verifyAppliedRuntime(ctx context.Context) error {
 		}
 		byRoute[key] = node
 	}
+	requirePorts := s.requiresNodePorts()
 	updates := make([]ManagedNode, 0)
 	for _, node := range pool {
 		configuredNode, exists := byRoute[node.URI+"\x00"+node.ChainProfileID]
 		if !exists {
 			return fmt.Errorf("运行配置缺少节点池成员")
 		}
-		if configuredNode.Port == 0 {
+		if requirePorts && configuredNode.Port == 0 {
 			return fmt.Errorf("运行配置包含无效端口")
 		}
 		if node.Port != configuredNode.Port || node.Name != configuredNode.Name {
@@ -2381,7 +2405,7 @@ func (s *Service) fetchSubscriptionViaPool(ctx context.Context, rawURL string, h
 		}
 		attempts++
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
-		client, closeClient, err := NewHTTPClientForURI(attemptCtx, s.tester.buildOutbound, node.ID, node.URI, timeout, s.tester.skipCertVerify)
+		client, closeClient, err := NewHTTPClientForURI(attemptCtx, s.tester.buildOutbound, node.ID, node.URI, timeout, s.tester.currentSkipCertVerify())
 		if err != nil {
 			cancel()
 			continue

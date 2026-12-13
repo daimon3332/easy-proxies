@@ -253,24 +253,40 @@ func ExtractNodeName(uri string) string {
 	return ""
 }
 
+// NormalizeMode validates and canonicalizes a runtime mode string.
+func NormalizeMode(mode string) (string, error) {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return "multi-port", nil
+	}
+	if mode == "multi_port" {
+		return "multi-port", nil
+	}
+	switch mode {
+	case "pool", "multi-port", "hybrid":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("unsupported mode %q (use 'pool', 'multi-port', or 'hybrid')", mode)
+	}
+}
+
+// RequiresNodePorts reports whether this mode allocates a dedicated listener
+// port for each pooled node.
+func (c *Config) RequiresNodePorts() bool {
+	return c != nil && (c.Mode == "multi-port" || c.Mode == "hybrid")
+}
+
 func (c *Config) normalize() error {
 	profiles, err := proxychain.NormalizeProfiles(c.ChainProfiles)
 	if err != nil {
 		return err
 	}
 	c.ChainProfiles = profiles
-	if c.Mode == "" {
-		c.Mode = "multi-port"
+	mode, err := NormalizeMode(c.Mode)
+	if err != nil {
+		return err
 	}
-	// Normalize mode name: support both multi-port and multi_port
-	if c.Mode == "multi_port" {
-		c.Mode = "multi-port"
-	}
-	switch c.Mode {
-	case "pool", "multi-port", "hybrid":
-	default:
-		return fmt.Errorf("unsupported mode %q (use 'pool', 'multi-port', or 'hybrid')", c.Mode)
-	}
+	c.Mode = mode
 	if c.Listener.Address == "" {
 		c.Listener.Address = "0.0.0.0"
 	}
@@ -424,13 +440,9 @@ func (c *Config) normalize() error {
 			continue
 		}
 
-		if c.Nodes[idx].Port == 0 {
-			if portCursor > 65535 {
-				return fmt.Errorf("no available ports found starting from %d", c.MultiPort.BasePort)
-			}
-			c.Nodes[idx].Port = uint16(portCursor)
-			portCursor++
-		}
+		// Pool mode shares cfg.Listener.Port across all nodes; individual nodes
+		// do not bind dedicated multi-port listeners.
+		c.Nodes[idx].Port = 0
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
@@ -465,17 +477,11 @@ func (c *Config) NormalizeWithPortMap(portMap map[string]uint16) error {
 		return err
 	}
 	c.ChainProfiles = profiles
-	if c.Mode == "" {
-		c.Mode = "multi-port"
+	mode, err := NormalizeMode(c.Mode)
+	if err != nil {
+		return err
 	}
-	if c.Mode == "multi_port" {
-		c.Mode = "multi-port"
-	}
-	switch c.Mode {
-	case "pool", "multi-port", "hybrid":
-	default:
-		return fmt.Errorf("unsupported mode %q (use 'pool', 'multi-port', or 'hybrid')", c.Mode)
-	}
+	c.Mode = mode
 	if c.Listener.Address == "" {
 		c.Listener.Address = "0.0.0.0"
 	}
@@ -607,12 +613,8 @@ func (c *Config) NormalizeWithPortMap(portMap map[string]uint16) error {
 			usedPorts[candidate] = true
 			log.Printf("📌 Assigned new port %d for node %q", candidate, c.Nodes[idx].Name)
 			portCursor++
-		} else if c.Nodes[idx].Port == 0 {
-			if portCursor > 65535 {
-				return fmt.Errorf("no available ports found starting from %d", c.MultiPort.BasePort)
-			}
-			c.Nodes[idx].Port = uint16(portCursor)
-			portCursor++
+		} else if !c.RequiresNodePorts() {
+			c.Nodes[idx].Port = 0
 		}
 
 		// Apply default credentials

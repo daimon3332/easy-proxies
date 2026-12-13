@@ -151,7 +151,7 @@ function latencyPill(n){
   return valuePill(`${ms} ms`,'red');
 }
 function countryPill(n){return n.country_code?valuePill(countryLabel(n.country_code),'green'):valuePill('-','muted')}
-function portPill(n){return n.port?valuePill(n.port,'green'):valuePill('-','muted')}
+function portPill(n){if(n.port)return valuePill(n.port,'green');if(S.settings?.mode==='pool'&&(n.in_pool||n.state==='in_pool'))return valuePill(`共享 ${S.settings?.listener?.port||2323}`,'green');return valuePill('-','muted')}
 async function api(path,opt={}){
   const headers={...(opt.headers||{})};
   if(opt.body!==undefined && !(opt.body instanceof FormData)) headers['Content-Type']='application/json';
@@ -329,7 +329,9 @@ async function refresh(){
   const request=beginPageRequest();
   try{
     if(['nodes','pool','failed'].includes(S.page)){
-      await Promise.all([loadManaged(S.page,request),loadImportSummary(request)]);
+      const tasks=[loadManaged(S.page,request),loadImportSummary(request)];
+      if(!S.settings)tasks.push(loadSettings(request).catch(err=>{if(isAbortError(err))throw err}));
+      await Promise.all(tasks);
       if(!isCurrentPageRequest(request))return;
       renderManaged(S.page);
     }else if(S.page==='config'){
@@ -362,7 +364,9 @@ async function refresh(){
 	  if(!isCurrentPageRequest(request))return;
 	  renderDashboard();
 	}else{
-      await Promise.all([loadSubscriptionConfig(request),loadImportSources(request),loadImportSummary(request),loadPortPreview(request),loadChainProfiles(request)]);
+      const tasks=[loadSubscriptionConfig(request),loadImportSources(request),loadImportSummary(request),loadPortPreview(request),loadChainProfiles(request)];
+      if(!S.settings)tasks.push(loadSettings(request).catch(err=>{if(isAbortError(err))throw err}));
+      await Promise.all(tasks);
       if(!isCurrentPageRequest(request))return;
       renderImport();
     }

@@ -294,6 +294,11 @@ func (s *Service) Restore(ctx context.Context, archive []byte) (RestoreResult, e
 			return RestoreResult{}, fmt.Errorf("恢复前置代理配置失败，已回滚: %w", err)
 		}
 	}
+	if updater, ok := s.activity.(interface {
+		UpdateRuntimeConfig(*config.Config)
+	}); ok {
+		updater.UpdateRuntimeConfig(restoredCfg)
+	}
 	if s.subscriptions != nil {
 		s.subscriptions.ApplyRestoredConfig(restoredCfg)
 	}

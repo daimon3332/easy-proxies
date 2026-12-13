@@ -97,9 +97,10 @@ type SubscriptionStatus struct {
 
 // Server exposes HTTP endpoints for monitoring.
 type Server struct {
-	cfg    Config
-	cfgMu  sync.RWMutex   // 保护动态配置字段
-	cfgSrc *config.Config // 可持久化的配置对象
+	cfg               Config
+	cfgMu             sync.RWMutex   // 保护动态配置字段
+	cfgSrc            *config.Config // 可持久化的配置对象
+	pendingModeReload bool           // 存在尚未重载生效的模式切换（用于无 RuntimeConfig 的 fallback）
 	mgr    *Manager
 	srv    *http.Server
 	logger *log.Logger
@@ -1166,6 +1167,16 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 
 		extIP := strings.TrimSpace(req.ExternalIP)
 		probeTarget := strings.TrimSpace(req.ProbeTarget)
+		normalizedMode := ""
+		if strings.TrimSpace(req.Mode) != "" {
+			var modeErr error
+			normalizedMode, modeErr = config.NormalizeMode(req.Mode)
+			if modeErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				writeJSON(w, map[string]any{"error": modeErr.Error()})
+				return
+			}
+		}
 
 		var logCfg *config.LogConfig
 		if req.Log != nil {
@@ -1185,11 +1196,15 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Update extended settings
+		var cfgSnapshot *config.Config
+		pendingModeReload := false
 		s.cfgMu.Lock()
 		if s.cfgSrc != nil {
-			if req.Mode != "" {
-				s.cfgSrc.Mode = req.Mode
+			if normalizedMode != "" && s.cfgSrc.Mode != normalizedMode {
+				s.cfgSrc.Mode = normalizedMode
+				s.pendingModeReload = true
 			}
+			pendingModeReload = s.pendingModeReload
 			if req.Listener != nil {
 				s.cfgSrc.Listener.Address = req.Listener.Address
 				s.cfgSrc.Listener.Port = req.Listener.Port
@@ -1232,8 +1247,22 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			_ = s.cfgSrc.SaveSettings()
+			copied := *s.cfgSrc
+			cfgSnapshot = &copied
 		}
 		s.cfgMu.Unlock()
+		// Keep NodeTester's runtime proxy mode aligned with the active sing-box
+		// instance until reload completes, while applying immediate probe settings.
+		if cfgSnapshot != nil {
+			if active := s.activeRuntimeConfig(); active != nil {
+				testerCfg := *active
+				testerCfg.Management.ProbeTarget = cfgSnapshot.Management.ProbeTarget
+				testerCfg.SkipCertVerify = cfgSnapshot.SkipCertVerify
+				s.syncImportRuntimeConfig(&testerCfg)
+			} else if s.nodeMgr == nil || !pendingModeReload {
+				s.syncImportRuntimeConfig(cfgSnapshot)
+			}
+		}
 
 		writeJSON(w, map[string]any{
 			"message":          "设置已保存",
@@ -1673,13 +1702,89 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.nodeMgr.TriggerReload(r.Context()); err != nil {
-		s.respondNodeError(w, err)
+	var reloadErr error
+	if forced, ok := s.nodeMgr.(interface{ ForceReload(context.Context) error }); ok {
+		reloadErr = forced.ForceReload(r.Context())
+	} else {
+		reloadErr = s.nodeMgr.TriggerReload(r.Context())
+	}
+	if reloadErr != nil {
+		// Re-sync NodeTester from the authoritative active runtime config in case
+		// BoxManager rolled back to the previous mode/settings.
+		s.syncImportRuntimeConfigFromActive()
+		s.respondNodeError(w, reloadErr)
+		return
+	}
+	s.cfgMu.Lock()
+	s.pendingModeReload = false
+	s.cfgMu.Unlock()
+	if err := s.syncImportRuntimeAfterReload(r.Context()); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]any{"error": fmt.Sprintf("运行核心已重载，但同步节点池端口失败: %v", err)})
 		return
 	}
 	writeJSON(w, map[string]any{
 		"message": "重载成功，现有连接已被中断",
 	})
+}
+
+func (s *Server) activeRuntimeConfig() *config.Config {
+	if s == nil || s.nodeMgr == nil {
+		return nil
+	}
+	// When nodeMgr distinguishes active runtime config from mutable pending
+	// config, return RuntimeConfig() verbatim (including nil on empty-pool
+	// startup) so pending settings never impersonate the active runtime.
+	if provider, ok := s.nodeMgr.(interface{ RuntimeConfig() *config.Config }); ok {
+		return provider.RuntimeConfig()
+	}
+	if provider, ok := s.nodeMgr.(interface{ CurrentConfig() *config.Config }); ok {
+		if active := provider.CurrentConfig(); active != nil {
+			return active
+		}
+	}
+	return nil
+}
+
+func (s *Server) syncImportRuntimeConfig(cfg *config.Config) {
+	if s == nil || s.importSvc == nil || cfg == nil {
+		return
+	}
+	if updater, ok := s.importSvc.(interface{ UpdateRuntimeConfig(*config.Config) }); ok {
+		updater.UpdateRuntimeConfig(cfg)
+	}
+}
+
+func (s *Server) syncImportRuntimeConfigFromActive() {
+	if s == nil || s.importSvc == nil {
+		return
+	}
+	if active := s.activeRuntimeConfig(); active != nil {
+		s.syncImportRuntimeConfig(active)
+		return
+	}
+	s.cfgMu.RLock()
+	var cfgSnapshot *config.Config
+	pending := s.pendingModeReload
+	if s.cfgSrc != nil {
+		copied := *s.cfgSrc
+		cfgSnapshot = &copied
+	}
+	s.cfgMu.RUnlock()
+	if cfgSnapshot != nil && (s.nodeMgr == nil || !pending) {
+		s.syncImportRuntimeConfig(cfgSnapshot)
+	}
+}
+
+func (s *Server) syncImportRuntimeAfterReload(ctx context.Context) error {
+	if s == nil || s.importSvc == nil {
+		return nil
+	}
+	s.syncImportRuntimeConfigFromActive()
+	if syncer, ok := s.importSvc.(interface{ SyncRuntimePorts(context.Context) error }); ok {
+		return syncer.SyncRuntimePorts(ctx)
+	}
+	return nil
 }
 
 func (s *Server) ensureNodeManager(w http.ResponseWriter) bool {

@@ -114,3 +114,35 @@ func TestLoadDoesNotFetchSubscriptionsDuringStartup(t *testing.T) {
 		t.Fatalf("HealthCheckTimeout = %s, want 5s", cfg.SubscriptionRefresh.HealthCheckTimeout)
 	}
 }
+
+func TestPoolModeLeavesNodePortsZero(t *testing.T) {
+	cfg := &Config{
+		Mode:      "pool",
+		Listener:  ListenerConfig{Address: "127.0.0.1", Port: 2323},
+		MultiPort: MultiPortConfig{Address: "127.0.0.1", BasePort: 24000},
+		Nodes: []NodeConfig{
+			{Name: "a", URI: "socks5://127.0.0.1:1080", Port: 24000},
+			{Name: "b", URI: "socks5://127.0.0.1:1081"},
+		},
+	}
+	if cfg.RequiresNodePorts() {
+		t.Fatal("RequiresNodePorts() = true for pool mode")
+	}
+	if err := cfg.normalize(); err != nil {
+		t.Fatalf("normalize() error = %v", err)
+	}
+	for _, node := range cfg.Nodes {
+		if node.Port != 0 {
+			t.Fatalf("normalize() pool node %q got port %d, want 0", node.Name, node.Port)
+		}
+	}
+	cfg.Nodes[0].Port = 24005
+	if err := cfg.NormalizeWithPortMap(map[string]uint16{cfg.Nodes[0].NodeKey(): 24005}); err != nil {
+		t.Fatalf("NormalizeWithPortMap() error = %v", err)
+	}
+	for _, node := range cfg.Nodes {
+		if node.Port != 0 {
+			t.Fatalf("NormalizeWithPortMap() pool node %q got port %d, want 0", node.Name, node.Port)
+		}
+	}
+}

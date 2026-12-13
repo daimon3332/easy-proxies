@@ -20,6 +20,7 @@ import (
 	"time"
 	"unsafe"
 
+	"easy_proxies/internal/config"
 	"easy_proxies/internal/proxychain"
 
 	"github.com/sagernet/sing-box"
@@ -74,6 +75,7 @@ func retryableProbeFailure(err error) bool {
 }
 
 type NodeTester struct {
+	cfgMu                sync.RWMutex
 	probeTarget          string
 	ipinfoURL            string
 	timeout              time.Duration
@@ -215,6 +217,45 @@ func WithRuntimeProxy(address, username, password string) TesterOption {
 	}
 }
 
+func (t *NodeTester) UpdateRuntimeConfig(cfg *config.Config) {
+	if t == nil || cfg == nil {
+		return
+	}
+	t.cfgMu.Lock()
+	defer t.cfgMu.Unlock()
+	if target := strings.TrimSpace(cfg.Management.ProbeTarget); target != "" {
+		t.probeTarget = target
+	}
+	t.skipCertVerify = cfg.SkipCertVerify
+	if cfg.RequiresNodePorts() {
+		t.runtimeProxyAddress = runtimeProxyHost(cfg.MultiPort.Address)
+		t.runtimeProxyUsername = cfg.MultiPort.Username
+		t.runtimeProxyPassword = cfg.MultiPort.Password
+	} else {
+		t.runtimeProxyAddress = ""
+		t.runtimeProxyUsername = ""
+		t.runtimeProxyPassword = ""
+	}
+}
+
+func (t *NodeTester) currentProbeTarget() string {
+	t.cfgMu.RLock()
+	defer t.cfgMu.RUnlock()
+	return t.probeTarget
+}
+
+func (t *NodeTester) currentSkipCertVerify() bool {
+	t.cfgMu.RLock()
+	defer t.cfgMu.RUnlock()
+	return t.skipCertVerify
+}
+
+func (t *NodeTester) currentRuntimeProxy() (address, username, password string, skipCertVerify bool) {
+	t.cfgMu.RLock()
+	defer t.cfgMu.RUnlock()
+	return t.runtimeProxyAddress, t.runtimeProxyUsername, t.runtimeProxyPassword, t.skipCertVerify
+}
+
 func (t *NodeTester) Test(ctx context.Context, node ManagedNode) (result TestResult) {
 	defer recoverTestResult(&result)
 
@@ -282,7 +323,7 @@ func (t *NodeTester) clientForNode(ctx context.Context, node ManagedNode) (*http
 
 func (t *NodeTester) clientForNodeWithTimeout(ctx context.Context, node ManagedNode, timeout time.Duration) (*http.Client, func(), error) {
 	tag := "test-" + safeTagPart(node.ID)
-	outbound, err := t.buildOutbound(tag, node.URI, t.skipCertVerify)
+	outbound, err := t.buildOutbound(tag, node.URI, t.currentSkipCertVerify())
 	if err != nil {
 		return nil, nil, fmt.Errorf("build outbound: %w", err)
 	}
@@ -303,7 +344,7 @@ func (t *NodeTester) clientForOutboundWithTimeout(ctx context.Context, tag strin
 	transport := &http.Transport{
 		Proxy: http.ProxyURL(proxyURL),
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: t.skipCertVerify,
+			InsecureSkipVerify: t.currentSkipCertVerify(),
 		},
 	}
 	client := &http.Client{
@@ -357,7 +398,7 @@ func newDirectProbeSession(tester *NodeTester, outbound adapter.Outbound, timeou
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			return outbound.DialContext(ctx, network, M.ParseSocksaddr(address))
 		},
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: tester.skipCertVerify},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: tester.currentSkipCertVerify()},
 	}
 	return &directProbeSession{
 		tester:    tester,
@@ -411,7 +452,7 @@ func (t *NodeTester) newProbeSession(ctx context.Context, node ManagedNode, time
 			hopURIs = append(hopURIs, hop.URI)
 		}
 		tag = fmt.Sprintf("%s-%d", tag, t.chainSessionID.Add(1))
-		configs, err := t.buildChainOutbounds(tag, node.URI, hopURIs, t.skipCertVerify)
+		configs, err := t.buildChainOutbounds(tag, node.URI, hopURIs, t.currentSkipCertVerify())
 		if err != nil {
 			return nil, permanentProbeFailure(err)
 		}
@@ -427,7 +468,7 @@ func (t *NodeTester) newProbeSession(ctx context.Context, node ManagedNode, time
 		session.cleanup = cleanup
 		return session, nil
 	}
-	config, err := t.buildOutbound(tag, node.URI, t.skipCertVerify)
+	config, err := t.buildOutbound(tag, node.URI, t.currentSkipCertVerify())
 	if err != nil {
 		return nil, permanentProbeFailure(fmt.Errorf("build outbound: %w", err))
 	}
@@ -461,7 +502,7 @@ func (t *NodeTester) TestChainProfile(ctx context.Context, profile proxychain.Pr
 		hopURIs = append(hopURIs, hop.URI)
 	}
 	tag := fmt.Sprintf("chain-baseline-%s-%d", safeTagPart(normalized.ID), t.chainSessionID.Add(1))
-	configs, err := t.buildChainOutbounds(tag, hopURIs[len(hopURIs)-1], hopURIs[:len(hopURIs)-1], t.skipCertVerify)
+	configs, err := t.buildChainOutbounds(tag, hopURIs[len(hopURIs)-1], hopURIs[:len(hopURIs)-1], t.currentSkipCertVerify())
 	if err != nil {
 		return TestResult{Error: err}
 	}
@@ -476,7 +517,7 @@ func (t *NodeTester) TestChainProfile(ctx context.Context, profile proxychain.Pr
 	session := newDirectProbeSession(t, outbound, t.timeout)
 	session.cleanup = cleanup
 	defer session.Close()
-	return session.Probe(ctx, t.probeTarget)
+	return session.Probe(ctx, t.currentProbeTarget())
 }
 
 func (t *NodeTester) FetchViaChain(ctx context.Context, profile proxychain.Profile, rawURL string, headers http.Header, timeout time.Duration) ([]byte, error) {
@@ -495,7 +536,7 @@ func (t *NodeTester) FetchViaChain(ctx context.Context, profile proxychain.Profi
 		hopURIs = append(hopURIs, hop.URI)
 	}
 	tag := fmt.Sprintf("chain-fetch-%s-%d", safeTagPart(normalized.ID), t.chainSessionID.Add(1))
-	configs, err := t.buildChainOutbounds(tag, hopURIs[len(hopURIs)-1], hopURIs[:len(hopURIs)-1], t.skipCertVerify)
+	configs, err := t.buildChainOutbounds(tag, hopURIs[len(hopURIs)-1], hopURIs[:len(hopURIs)-1], t.currentSkipCertVerify())
 	if err != nil {
 		return nil, err
 	}
@@ -622,7 +663,7 @@ func (t *NodeTester) probeBatchWithProgress(ctx context.Context, nodes []Managed
 			}
 		}
 		pending := append([]ManagedNode(nil), nodes...)
-		target := t.probeTarget
+		target := t.currentProbeTarget()
 		for round := 1; round <= probeRounds && len(pending) > 0; round++ {
 			if round > 1 {
 				select {
@@ -679,7 +720,8 @@ func (t *NodeTester) probeBatchWithProgress(ctx context.Context, nodes []Managed
 }
 
 func (t *NodeTester) probeRuntimeListener(ctx context.Context, node ManagedNode, target string, timeout time.Duration, result TestResult) TestResult {
-	if t.runtimeProxyAddress == "" || !node.InPool && node.State != StateInPool {
+	proxyAddress, proxyUsername, proxyPassword, skipCertVerify := t.currentRuntimeProxy()
+	if proxyAddress == "" || !node.InPool && node.State != StateInPool {
 		return result
 	}
 	if node.Port == 0 {
@@ -688,14 +730,14 @@ func (t *NodeTester) probeRuntimeListener(ctx context.Context, node ManagedNode,
 
 	proxyURL := &url.URL{
 		Scheme: "http",
-		Host:   net.JoinHostPort(t.runtimeProxyAddress, fmt.Sprintf("%d", node.Port)),
+		Host:   net.JoinHostPort(proxyAddress, fmt.Sprintf("%d", node.Port)),
 	}
-	if t.runtimeProxyUsername != "" || t.runtimeProxyPassword != "" {
-		proxyURL.User = url.UserPassword(t.runtimeProxyUsername, t.runtimeProxyPassword)
+	if proxyUsername != "" || proxyPassword != "" {
+		proxyURL.User = url.UserPassword(proxyUsername, proxyPassword)
 	}
 	transport := &http.Transport{
 		Proxy:           http.ProxyURL(proxyURL),
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: t.skipCertVerify},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: skipCertVerify},
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: timeout}
@@ -939,7 +981,7 @@ func startProxyBox(ctx context.Context, outboundTag string, outbound option.Outb
 }
 
 func (t *NodeTester) probe(ctx context.Context, client *http.Client) error {
-	return t.probeTargetURL(ctx, client, t.probeTarget)
+	return t.probeTargetURL(ctx, client, t.currentProbeTarget())
 }
 
 func (t *NodeTester) probeTargetURL(ctx context.Context, client *http.Client, target string) error {

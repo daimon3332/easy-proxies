@@ -117,7 +117,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		if err := boxMgr.RebuildPortAssignments(); err != nil {
 			return fmt.Errorf("rebuild port assignments: %w", err)
 		}
-		if err := syncPoolRuntimePorts(nodeStore, poolNodes, cfg.Nodes); err != nil {
+		if err := syncPoolRuntimePorts(nodeStore, poolNodes, cfg.Nodes, cfg.RequiresNodePorts()); err != nil {
 			return fmt.Errorf("sync rebuilt port assignments: %w", err)
 		}
 	}
@@ -129,7 +129,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		importer.WithChainProfiles(cfg.ChainProfiles),
 		importer.WithChainOutboundBuilder(builder.BuildChainOutbounds),
 	}
-	if cfg.Mode == "multi-port" || cfg.Mode == "hybrid" {
+	if cfg.RequiresNodePorts() {
 		testerOptions = append(testerOptions, importer.WithRuntimeProxy(
 			cfg.MultiPort.Address,
 			cfg.MultiPort.Username,
@@ -203,7 +203,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	return nil
 }
 
-func syncPoolRuntimePorts(store *importer.Store, poolNodes []importer.ManagedNode, configNodes []config.NodeConfig) error {
+func syncPoolRuntimePorts(store *importer.Store, poolNodes []importer.ManagedNode, configNodes []config.NodeConfig, requirePorts bool) error {
 	if store == nil || len(poolNodes) == 0 {
 		return nil
 	}
@@ -214,7 +214,7 @@ func syncPoolRuntimePorts(store *importer.Store, poolNodes []importer.ManagedNod
 	updates := make([]importer.ManagedNode, 0)
 	for _, node := range poolNodes {
 		configured, ok := byRoute[node.URI+"\x00"+node.ChainProfileID]
-		if !ok || configured.Port == 0 {
+		if !ok || (requirePorts && configured.Port == 0) {
 			return fmt.Errorf("runtime port missing for pool node")
 		}
 		if node.Port == configured.Port && node.Name == configured.Name {

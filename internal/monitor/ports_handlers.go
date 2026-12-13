@@ -33,17 +33,23 @@ type portStatus struct {
 	NodeName   string `json:"node_name,omitempty"`
 	Configured bool   `json:"configured"`
 	Available  bool   `json:"available"`
+	Listening  bool   `json:"listening"`
 	Reason     string `json:"reason,omitempty"`
 }
 
 type portsStatusResponse struct {
-	Address      string              `json:"address"`
-	BasePort     uint16              `json:"base_port"`
-	TargetCount  int                 `json:"target_count"`
-	Recommended  *portRecommendation `json:"recommended,omitempty"`
-	Ports        []portStatus        `json:"ports"`
-	SkippedPorts []uint16            `json:"skipped_ports,omitempty"`
-	SkippedAt    string              `json:"skipped_at,omitempty"`
+	Mode            string              `json:"mode"`
+	Address         string              `json:"address"`
+	BasePort        uint16              `json:"base_port"`
+	ListenerAddress string              `json:"listener_address,omitempty"`
+	ListenerPort    uint16              `json:"listener_port,omitempty"`
+	ListenerActive  bool                `json:"listener_active"`
+	PoolCount       int                 `json:"pool_count"`
+	TargetCount     int                 `json:"target_count"`
+	Recommended     *portRecommendation `json:"recommended,omitempty"`
+	Ports           []portStatus        `json:"ports"`
+	SkippedPorts    []uint16            `json:"skipped_ports,omitempty"`
+	SkippedAt       string              `json:"skipped_at,omitempty"`
 }
 
 type portSource struct {
@@ -79,6 +85,36 @@ func (s *Server) handlePortsStatus(w http.ResponseWriter, r *http.Request) {
 	if cfgSrc == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		writeJSON(w, map[string]string{"error": "config not available"})
+		return
+	}
+
+	listenerAddress := cfgSrc.Listener.Address
+	if host, _, err := net.SplitHostPort(listenerAddress); err == nil {
+		listenerAddress = host
+	}
+	listenerPort := int(cfgSrc.Listener.Port)
+	listenerActive := false
+	if (cfgSrc.Mode == "pool" || cfgSrc.Mode == "hybrid") && cfgSrc.Listener.Port > 0 {
+		listenerActive = isPortListening(listenerAddress, cfgSrc.Listener.Port)
+	}
+	if !cfgSrc.RequiresNodePorts() {
+		poolCount := len(cfgSrc.Nodes)
+		if s.importSvc != nil {
+			if nodes, err := s.importSvc.ListPool(); err == nil {
+				poolCount = len(nodes)
+			}
+		}
+		writeJSON(w, portsStatusResponse{
+			Mode:            cfgSrc.Mode,
+			Address:         listenerAddress,
+			BasePort:        cfgSrc.Listener.Port,
+			ListenerAddress: listenerAddress,
+			ListenerPort:    cfgSrc.Listener.Port,
+			ListenerActive:  listenerActive,
+			PoolCount:       poolCount,
+			TargetCount:     poolCount,
+			Ports:           []portStatus{},
+		})
 		return
 	}
 
@@ -162,8 +198,6 @@ func (s *Server) handlePortsStatus(w http.ResponseWriter, r *http.Request) {
 		to = 65535
 	}
 
-	listenerPort := int(cfgSrc.Listener.Port)
-
 	ports := make([]portStatus, to-from+1)
 	const scanWorkers = 32
 	var wg sync.WaitGroup
@@ -185,13 +219,18 @@ func (s *Server) handlePortsStatus(w http.ResponseWriter, r *http.Request) {
 		skippedAtStr = skippedAt.Format(time.RFC3339)
 	}
 	writeJSON(w, portsStatusResponse{
-		Address:      address,
-		BasePort:     uint16(from),
-		TargetCount:  targetCount,
-		Recommended:  recommendPorts(address, listenerPort, sources, from, targetCount),
-		Ports:        ports,
-		SkippedPorts: skipped,
-		SkippedAt:    skippedAtStr,
+		Mode:            cfgSrc.Mode,
+		Address:         address,
+		BasePort:        uint16(from),
+		ListenerAddress: listenerAddress,
+		ListenerPort:    cfgSrc.Listener.Port,
+		ListenerActive:  listenerActive,
+		PoolCount:       len(sources),
+		TargetCount:     targetCount,
+		Recommended:     recommendPorts(address, listenerPort, sources, from, targetCount),
+		Ports:           ports,
+		SkippedPorts:    skipped,
+		SkippedAt:       skippedAtStr,
 	})
 }
 
@@ -202,16 +241,19 @@ func (s *Server) portStatusFor(address string, listenerPort int, configured map[
 		ps.NodeName = nc.Name
 		ps.Configured = nc.Known
 		ps.Available = false
+		ps.Listening = isPortListening(address, uint16(p))
 		ps.Reason = "used_by_pool"
 		return ps
 	}
 	if p == listenerPort {
 		ps.Available = false
+		ps.Listening = isPortListening(address, uint16(p))
 		ps.Reason = "listener_conflict"
 		return ps
 	}
 	if isPortListening(address, uint16(p)) {
 		ps.Available = false
+		ps.Listening = true
 		ps.Reason = "occupied_by_os"
 		return ps
 	}

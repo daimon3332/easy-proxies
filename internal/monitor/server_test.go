@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -208,13 +209,84 @@ func TestHandleSubscriptionConfigUpdatesSchedulerWhenRefreshFalse(t *testing.T) 
 	}
 }
 
-type fakeSubDeleteFailImportSvc struct {
-	ImportService
-	deleteSubErr error
+type fakeSettingsRuntimeNodeMgr struct {
+	NodeManager
+	runtimeCfg *config.Config
+	pendingCfg *config.Config
 }
 
-func (f *fakeSubDeleteFailImportSvc) DeleteBySubscription(string) (int, error) {
+func (f *fakeSettingsRuntimeNodeMgr) RuntimeConfig() *config.Config {
+	if f.runtimeCfg == nil {
+		return nil
+	}
+	copied := *f.runtimeCfg
+	return &copied
+}
+
+func (f *fakeSettingsRuntimeNodeMgr) TriggerReload(context.Context) error {
+	if f.pendingCfg != nil {
+		copied := *f.pendingCfg
+		f.runtimeCfg = &copied
+	}
+	return nil
+}
+
+type fakeRuntimeSyncImportSvc struct {
+	ImportService
+	syncedModes   []string
+	deleteSubErr  error
+	syncPortsCall int
+}
+
+func (f *fakeRuntimeSyncImportSvc) UpdateRuntimeConfig(cfg *config.Config) {
+	if cfg != nil {
+		f.syncedModes = append(f.syncedModes, cfg.Mode)
+	}
+}
+
+func (f *fakeRuntimeSyncImportSvc) SyncRuntimePorts(context.Context) error {
+	f.syncPortsCall++
+	return nil
+}
+
+func (f *fakeRuntimeSyncImportSvc) DeleteBySubscription(string) (int, error) {
 	return 0, f.deleteSubErr
+}
+
+func TestSettingsConsecutivePendingModeDoesNotSwitchTesterBeforeReload(t *testing.T) {
+	cfg := &config.Config{
+		Mode:      "multi-port",
+		MultiPort: config.MultiPortConfig{Address: "127.0.0.1", BasePort: 24000},
+		Listener:  config.ListenerConfig{Address: "127.0.0.1", Port: 2323},
+	}
+	cfg.SetFilePath(filepath.Join(t.TempDir(), "config.yaml"))
+	if err := cfg.SaveFull(); err != nil {
+		t.Fatal(err)
+	}
+	runtimeCopy := *cfg
+	nodeMgr := &fakeSettingsRuntimeNodeMgr{runtimeCfg: &runtimeCopy, pendingCfg: cfg}
+	importSvc := &fakeRuntimeSyncImportSvc{}
+	server := &Server{cfgSrc: cfg, nodeMgr: nodeMgr, importSvc: importSvc}
+
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		server.handleSettings(rec, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"mode":"pool"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT #%d status=%d body=%s", i+1, rec.Code, rec.Body.String())
+		}
+		if len(importSvc.syncedModes) == 0 || importSvc.syncedModes[len(importSvc.syncedModes)-1] != "multi-port" {
+			t.Fatalf("PUT #%d prematurely synced tester mode before reload: %v", i+1, importSvc.syncedModes)
+		}
+	}
+
+	reloadRec := httptest.NewRecorder()
+	server.handleReload(reloadRec, httptest.NewRequest(http.MethodPost, "/api/reload", nil))
+	if reloadRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/reload status=%d body=%s", reloadRec.Code, reloadRec.Body.String())
+	}
+	if importSvc.syncedModes[len(importSvc.syncedModes)-1] != "pool" {
+		t.Fatalf("tester mode after reload = %v, want pool", importSvc.syncedModes)
+	}
 }
 
 func TestSubscriptionDeleteSyncsSchedulerWhenNodeDeleteFails(t *testing.T) {
@@ -230,7 +302,7 @@ func TestSubscriptionDeleteSyncsSchedulerWhenNodeDeleteFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	refresher := &fakeSubscriptionScheduleRefresher{}
-	importSvc := &fakeSubDeleteFailImportSvc{deleteSubErr: errors.New("reload failed")}
+	importSvc := &fakeRuntimeSyncImportSvc{deleteSubErr: errors.New("reload failed")}
 	server := &Server{cfgSrc: cfg, subRefresher: refresher, importSvc: importSvc}
 
 	rec := httptest.NewRecorder()
@@ -240,5 +312,41 @@ func TestSubscriptionDeleteSyncsSchedulerWhenNodeDeleteFails(t *testing.T) {
 	}
 	if refresher.calls != 1 || refresher.triggerNow || len(refresher.urls) != 1 || refresher.urls[0] != "https://example.test/b" {
 		t.Fatalf("scheduler after failed node delete = %#v, want 1 call with remaining URL and triggerNow=false", refresher)
+	}
+}
+
+func TestSettingsEmptyPoolStartupDoesNotSwitchTesterBeforeReload(t *testing.T) {
+	cfg := &config.Config{
+		Mode:      "multi-port",
+		MultiPort: config.MultiPortConfig{Address: "127.0.0.1", BasePort: 24000},
+		Listener:  config.ListenerConfig{Address: "127.0.0.1", Port: 2323},
+	}
+	cfg.SetFilePath(filepath.Join(t.TempDir(), "config.yaml"))
+	if err := cfg.SaveFull(); err != nil {
+		t.Fatal(err)
+	}
+	// Empty-pool startup: runtimeCfg is nil because sing-box has not started yet.
+	nodeMgr := &fakeSettingsRuntimeNodeMgr{runtimeCfg: nil, pendingCfg: cfg}
+	importSvc := &fakeRuntimeSyncImportSvc{}
+	server := &Server{cfgSrc: cfg, nodeMgr: nodeMgr, importSvc: importSvc}
+
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		server.handleSettings(rec, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"mode":"pool"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT #%d status=%d body=%s", i+1, rec.Code, rec.Body.String())
+		}
+		if len(importSvc.syncedModes) != 0 {
+			t.Fatalf("PUT #%d prematurely synced tester during empty-pool startup: %v", i+1, importSvc.syncedModes)
+		}
+	}
+
+	reloadRec := httptest.NewRecorder()
+	server.handleReload(reloadRec, httptest.NewRequest(http.MethodPost, "/api/reload", nil))
+	if reloadRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/reload status=%d body=%s", reloadRec.Code, reloadRec.Body.String())
+	}
+	if len(importSvc.syncedModes) == 0 || importSvc.syncedModes[len(importSvc.syncedModes)-1] != "pool" {
+		t.Fatalf("tester mode after reload = %v, want pool", importSvc.syncedModes)
 	}
 }

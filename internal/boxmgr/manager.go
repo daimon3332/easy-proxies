@@ -101,6 +101,22 @@ func (m *Manager) Diagnostics() map[string]any {
 	return result
 }
 
+func runtimeProbeHost(address string) string {
+	host := strings.TrimSpace(address)
+	if host == "" || host == "0.0.0.0" {
+		return "127.0.0.1"
+	}
+	if host == "::" || host == "[::]" {
+		return "::1"
+	}
+	return host
+}
+
+type runtimePortTarget struct {
+	host string
+	port uint16
+}
+
 func (m *Manager) VerifyRuntime(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -111,23 +127,29 @@ func (m *Manager) VerifyRuntime(ctx context.Context) error {
 	if cfg == nil {
 		return errConfigUnavailable
 	}
-	if cfg.Mode != "multi-port" && cfg.Mode != "hybrid" || len(cfg.Nodes) == 0 {
+	if len(cfg.Nodes) == 0 {
 		return nil
 	}
-	host := strings.TrimSpace(cfg.MultiPort.Address)
-	if host == "" || host == "0.0.0.0" {
-		host = "127.0.0.1"
-	} else if host == "::" || host == "[::]" {
-		host = "::1"
+	pending := make([]runtimePortTarget, 0, len(cfg.Nodes)+1)
+	if cfg.Mode == "pool" || cfg.Mode == "hybrid" {
+		pending = append(pending, runtimePortTarget{
+			host: runtimeProbeHost(cfg.Listener.Address),
+			port: cfg.Listener.Port,
+		})
 	}
-	pending := make([]uint16, 0, len(cfg.Nodes))
-	for _, node := range cfg.Nodes {
-		pending = append(pending, node.Port)
+	if cfg.RequiresNodePorts() {
+		host := runtimeProbeHost(cfg.MultiPort.Address)
+		for _, node := range cfg.Nodes {
+			pending = append(pending, runtimePortTarget{host: host, port: node.Port})
+		}
+	}
+	if len(pending) == 0 {
+		return nil
 	}
 	readyCtx, cancel := context.WithTimeout(ctx, runtimePortReadyTimeout)
 	defer cancel()
 	for {
-		pending = unavailableRuntimePorts(readyCtx, host, pending)
+		pending = unavailableRuntimePorts(readyCtx, pending)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -152,11 +174,11 @@ func (m *Manager) VerifyRuntime(ctx context.Context) error {
 		}
 	}
 	samples := make([]string, 0, min(8, len(pending)))
-	for _, port := range pending[:min(8, len(pending))] {
-		if port == 0 {
+	for _, target := range pending[:min(8, len(pending))] {
+		if target.port == 0 {
 			samples = append(samples, "未分配")
 		} else {
-			samples = append(samples, strconv.Itoa(int(port)))
+			samples = append(samples, strconv.Itoa(int(target.port)))
 		}
 	}
 	return fmt.Errorf("%d 个运行端口不可用（示例: %s）", len(pending), strings.Join(samples, ", "))
@@ -174,26 +196,26 @@ func (m *Manager) ValidateNode(ctx context.Context, node config.NodeConfig) erro
 	return builder.ValidateNodeConfig(cfg, node)
 }
 
-func unavailableRuntimePorts(ctx context.Context, host string, ports []uint16) []uint16 {
-	if len(ports) == 0 {
+func unavailableRuntimePorts(ctx context.Context, targets []runtimePortTarget) []runtimePortTarget {
+	if len(targets) == 0 {
 		return nil
 	}
-	jobs := make(chan uint16)
-	failures := make(chan uint16, len(ports))
+	jobs := make(chan runtimePortTarget)
+	failures := make(chan runtimePortTarget, len(targets))
 	var workers sync.WaitGroup
-	for range min(32, len(ports)) {
+	for range min(32, len(targets)) {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			dialer := net.Dialer{Timeout: time.Second}
-			for port := range jobs {
-				if port == 0 {
-					failures <- port
+			for target := range jobs {
+				if target.port == 0 {
+					failures <- target
 					continue
 				}
-				conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+				conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(target.host, strconv.Itoa(int(target.port))))
 				if err != nil {
-					failures <- port
+					failures <- target
 					continue
 				}
 				_ = conn.Close()
@@ -202,19 +224,19 @@ func unavailableRuntimePorts(ctx context.Context, host string, ports []uint16) [
 	}
 	go func() {
 		defer close(jobs)
-		for _, port := range ports {
+		for _, target := range targets {
 			select {
 			case <-ctx.Done():
 				return
-			case jobs <- port:
+			case jobs <- target:
 			}
 		}
 	}()
 	workers.Wait()
 	close(failures)
-	result := make([]uint16, 0, len(failures))
-	for port := range failures {
-		result = append(result, port)
+	result := make([]runtimePortTarget, 0, len(failures))
+	for target := range failures {
+		result = append(result, target)
 	}
 	return result
 }
@@ -368,7 +390,14 @@ func (m *Manager) startLocked(ctx context.Context) error {
 	}
 	m.currentBox = instance
 	m.runtimeCfg = cloneConfig(cfg)
+	server := m.monitorServer
 	m.mu.Unlock()
+
+	// Publish active config pointer so WebUI settings changes target the live
+	// config even after an empty-pool startup replaces m.cfg on first start.
+	if server != nil {
+		server.SetConfig(cfg)
+	}
 
 	m.configureHealthChecks(cfg, false)
 
@@ -614,7 +643,10 @@ func (m *Manager) rebuildMultiPortAssignments(cfg *config.Config) error {
 	if cfg == nil {
 		return errors.New("config is nil")
 	}
-	if cfg.Mode != "multi-port" && cfg.Mode != "hybrid" {
+	if !cfg.RequiresNodePorts() {
+		for i := range cfg.Nodes {
+			cfg.Nodes[i].Port = 0
+		}
 		return nil
 	}
 
@@ -1144,6 +1176,10 @@ func (m *Manager) applyConfigSettings(cfg *config.Config) {
 }
 
 func (m *Manager) storePortIndex(cfg *config.Config) {
+	if cfg == nil || !cfg.RequiresNodePorts() {
+		m.portIndex.Store(map[string]uint16{})
+		return
+	}
 	ports := make(map[string]uint16, len(cfg.Nodes))
 	for _, node := range cfg.Nodes {
 		if node.URI != "" && node.Port > 0 {
@@ -1670,6 +1706,17 @@ func (m *Manager) CurrentConfig() *config.Config {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.copyConfigLocked()
+}
+
+// RuntimeConfig returns a deep copy of the currently active runtime config,
+// or nil when no sing-box runtime has been activated yet.
+func (m *Manager) RuntimeConfig() *config.Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.runtimeCfg == nil {
+		return nil
+	}
+	return cloneConfig(m.runtimeCfg)
 }
 
 // RebuildPortAssignments repacks multi-port assignments sequentially from

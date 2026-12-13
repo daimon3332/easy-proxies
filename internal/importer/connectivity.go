@@ -1475,13 +1475,14 @@ func (s *Service) ApplyConnectivityPool(ctx context.Context, req ConnectivityPor
 		fingerprint := connectivityRouteFingerprint(ManagedNode{URI: node.URI, ChainProfileID: node.ChainProfileID})
 		configuredByRoute[fingerprint] = node
 	}
+	requirePorts := s.requiresNodePorts()
 	updates := make([]ManagedNode, 0, len(nodesBefore))
 	order := 0
 	for _, node := range nodesBefore {
 		_, desired := desiredIDs[node.ID]
 		if desired {
 			configuredNode, found := configuredByRoute[connectivityRouteFingerprint(node)]
-			if !found || configuredNode.Port == 0 {
+			if !found || (requirePorts && configuredNode.Port == 0) {
 				return ConnectivityPortApplyResponse{}, rollback(fmt.Errorf("生成后的运行配置缺少节点端口"))
 			}
 			node.Name = configuredNode.Name

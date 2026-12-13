@@ -59,6 +59,11 @@ function syncImportChainForTag(value){
 }
 function renderGeneratedPorts(ports,total=ports.length){
   if(!ports.length)return '<div class="empty"><strong>还没有生成端口</strong><span>粘贴订阅链接后点击“导入并测试”。</span></div>';
+  if(S.settings?.mode==='pool'){
+    const listenPort=Number(S.settings?.listener?.port)||2323;
+    const listenAddr=S.settings?.listener?.address||'127.0.0.1';
+    return `<div class="port-list"><div class="port"><b>${esc(listenPort)}</b><span class="muted">Pool 共享入口（${esc(listenAddr)}:${esc(listenPort)} · 共 ${esc(total)} 个池内节点）</span><button class="btn small ghost" onclick="copyPort('${esc(listenPort)}')" title="复制地址" aria-label="复制端口 ${esc(listenPort)}">${icon('copy','sm')}</button></div>${ports.map(n=>`<div class="port"><b>共享</b><span class="muted" title="${esc(nodeName(n))}">${esc(nodeName(n))}</span></div>`).join('')}</div>${total>ports.length?`<p class="muted">已显示前 ${ports.length} 个节点，其余可在“可用端口”页面查看。</p>`:''}`;
+  }
   return `<div class="port-list">${ports.map(n=>`<div class="port"><b>${esc(n.port||'-')}</b><span class="muted" title="${esc(nodeName(n))}">${esc(nodeName(n))}</span><button class="btn small ghost" onclick="copyPort('${esc(n.port||'')}')" title="复制地址" aria-label="复制端口 ${esc(n.port||'')}">${icon('copy','sm')}</button></div>`).join('')}</div>${total>ports.length?`<p class="muted">已显示前 ${ports.length} 个端口，其余可在“可用端口”页面查看。</p>`:''}`;
 }
 async function copyPort(port){

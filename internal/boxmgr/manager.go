@@ -393,8 +393,8 @@ func (m *Manager) startLocked(ctx context.Context) error {
 	server := m.monitorServer
 	m.mu.Unlock()
 
-	// Publish active config pointer so WebUI settings changes target the live
-	// config even after an empty-pool startup replaces m.cfg on first start.
+	// Sync config pointer to monitor server after initial start so WebUI settings
+	// mutations always target the active Manager config (including after empty-pool boot).
 	if server != nil {
 		server.SetConfig(cfg)
 	}
@@ -467,19 +467,21 @@ func (m *Manager) reloadLocked(newCfg *config.Config) error {
 		_ = oldRouter.Stop()
 	}
 
-	if err := m.rebuildMultiPortAssignments(newCfg); err != nil {
-		m.rollbackToOldConfig(ctx, oldCfg)
-		return fmt.Errorf("rebuild multi-port assignments: %w", err)
+	// Give OS time to release closed listener sockets before probing port availability.
+	if oldBox != nil || oldRouter != nil {
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	if err := m.rebuildMultiPortAssignmentsWithOwned(newCfg, nil); err != nil {
+		rbErr := m.rollbackToOldConfig(ctx, oldCfg)
+		return wrapReloadRollbackError(fmt.Errorf("rebuild multi-port assignments: %w", err), rbErr)
 	}
 	if newCfg.FilePath() != "" {
 		if err := newCfg.Save(); err != nil {
-			m.rollbackToOldConfig(ctx, oldCfg)
-			return fmt.Errorf("save rebuilt config: %w", err)
+			rbErr := m.rollbackToOldConfig(ctx, oldCfg)
+			return wrapReloadRollbackError(fmt.Errorf("save rebuilt config: %w", err), rbErr)
 		}
 	}
-
-	// Give OS time to release ports
-	time.Sleep(500 * time.Millisecond)
 
 	// Reset shared state store to ensure clean state for new config
 	pool.ResetSharedStateStore()
@@ -498,8 +500,8 @@ func (m *Manager) reloadLocked(newCfg *config.Config) error {
 		var err error
 		instance, err = m.createBox(ctx, newCfg)
 		if err != nil {
-			m.rollbackToOldConfig(ctx, oldCfg)
-			return fmt.Errorf("create new box: %w", err)
+			rbErr := m.rollbackToOldConfig(ctx, oldCfg)
+			return wrapReloadRollbackError(fmt.Errorf("create new box: %w", err), rbErr)
 		}
 		if err = instance.Start(); err != nil {
 			m.closeRuntimeInstance(instance)
@@ -512,21 +514,21 @@ func (m *Manager) reloadLocked(newCfg *config.Config) error {
 					continue
 				}
 			}
-			m.rollbackToOldConfig(ctx, oldCfg)
-			return fmt.Errorf("start new box: %w", err)
+			rbErr := m.rollbackToOldConfig(ctx, oldCfg)
+			return wrapReloadRollbackError(fmt.Errorf("start new box: %w", err), rbErr)
 		}
 		started = true
 		break
 	}
 	if !started {
-		m.rollbackToOldConfig(ctx, oldCfg)
-		return fmt.Errorf("start new box: exhausted port conflict retries")
+		rbErr := m.rollbackToOldConfig(ctx, oldCfg)
+		return wrapReloadRollbackError(fmt.Errorf("start new box: exhausted port conflict retries"), rbErr)
 	}
 	if portsChanged && newCfg.FilePath() != "" {
 		if err := newCfg.Save(); err != nil {
 			m.closeRuntimeInstance(instance)
-			m.rollbackToOldConfig(ctx, oldCfg)
-			return fmt.Errorf("save reassigned ports: %w", err)
+			rbErr := m.rollbackToOldConfig(ctx, oldCfg)
+			return wrapReloadRollbackError(fmt.Errorf("save reassigned ports: %w", err), rbErr)
 		}
 	}
 
@@ -597,16 +599,42 @@ func (m *Manager) configureHealthChecks(cfg *config.Config, reloaded bool) {
 	}()
 }
 
+type reloadRollbackError struct {
+	err         error
+	rollbackErr error
+}
+
+func (e *reloadRollbackError) Error() string {
+	return fmt.Sprintf("%v (rollback failed: %v)", e.err, e.rollbackErr)
+}
+
+func (e *reloadRollbackError) Unwrap() error {
+	return e.err
+}
+
+func (e *reloadRollbackError) RollbackError() error {
+	return e.rollbackErr
+}
+
+func wrapReloadRollbackError(err, rollbackErr error) error {
+	if rollbackErr == nil {
+		return err
+	}
+	return &reloadRollbackError{err: err, rollbackErr: rollbackErr}
+}
+
 // rollbackToOldConfig attempts to restart with the previous configuration.
-func (m *Manager) rollbackToOldConfig(ctx context.Context, oldCfg *config.Config) {
+func (m *Manager) rollbackToOldConfig(ctx context.Context, oldCfg *config.Config) error {
 	m.mu.RLock()
 	closing := m.closing
 	m.mu.RUnlock()
 	if oldCfg == nil || closing || ctx.Err() != nil {
-		return
+		return nil
 	}
+	var saveErr error
 	if oldCfg.FilePath() != "" {
 		if err := oldCfg.Save(); err != nil {
+			saveErr = fmt.Errorf("persist previous config: %w", err)
 			m.logger.Errorf("rollback failed to persist previous config: %v", err)
 		}
 	}
@@ -614,18 +642,24 @@ func (m *Manager) rollbackToOldConfig(ctx context.Context, oldCfg *config.Config
 	instance, err := m.createBox(ctx, oldCfg)
 	if err != nil {
 		m.logger.Errorf("rollback failed to create box: %v", err)
-		return
+		if saveErr != nil {
+			return fmt.Errorf("%v; create previous box: %w", saveErr, err)
+		}
+		return fmt.Errorf("create previous box: %w", err)
 	}
 	if err := instance.Start(); err != nil {
 		m.closeRuntimeInstance(instance)
 		m.logger.Errorf("rollback failed to start box: %v", err)
-		return
+		if saveErr != nil {
+			return fmt.Errorf("%v; start previous box: %w", saveErr, err)
+		}
+		return fmt.Errorf("start previous box: %w", err)
 	}
 	m.mu.Lock()
 	if m.closing {
 		m.mu.Unlock()
 		m.closeRuntimeInstance(instance)
-		return
+		return saveErr
 	}
 	m.currentBox = instance
 	m.cfg = oldCfg
@@ -637,9 +671,23 @@ func (m *Manager) rollbackToOldConfig(ctx context.Context, oldCfg *config.Config
 		m.monitorServer.SetConfig(m.cfg)
 	}
 	m.logger.Infof("rollback successful")
+	return saveErr
 }
 
 func (m *Manager) rebuildMultiPortAssignments(cfg *config.Config) error {
+	var owned map[uint16]bool
+	if cfg != nil && cfg.RequiresNodePorts() {
+		owned = make(map[uint16]bool, len(cfg.Nodes))
+		for _, n := range cfg.Nodes {
+			if n.Port > 0 {
+				owned[n.Port] = true
+			}
+		}
+	}
+	return m.rebuildMultiPortAssignmentsWithOwned(cfg, owned)
+}
+
+func (m *Manager) rebuildMultiPortAssignmentsWithOwned(cfg *config.Config, mineSet map[uint16]bool) error {
 	if cfg == nil {
 		return errors.New("config is nil")
 	}
@@ -657,16 +705,6 @@ func (m *Manager) rebuildMultiPortAssignments(cfg *config.Config) error {
 	address := cfg.MultiPort.Address
 	if address == "" {
 		address = "0.0.0.0"
-	}
-
-	// Ports currently held by our own pool — skip OS-availability check on these
-	// so that mid-reload (when our existing listeners still hold their ports)
-	// the allocator doesn't falsely flag them as "occupied".
-	mineSet := make(map[uint16]bool, len(cfg.Nodes))
-	for _, n := range cfg.Nodes {
-		if n.Port > 0 {
-			mineSet[n.Port] = true
-		}
 	}
 
 	used := make(map[uint16]struct{}, len(cfg.Nodes)+1)
@@ -1283,7 +1321,7 @@ func (m *Manager) RestoreConfigNodes(ctx context.Context, nodes []config.NodeCon
 		return fmt.Errorf("save restored nodes: %w", err)
 	}
 	m.mu.Unlock()
-	return m.triggerReloadLocked(ctx)
+	return m.triggerReloadLocked(ctx, false)
 }
 
 // CreateNode adds a new node to the config and saves it.
@@ -1560,10 +1598,22 @@ func (m *Manager) ReorderNodes(ctx context.Context, names []string) error {
 func (m *Manager) TriggerReload(ctx context.Context) error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
-	return m.triggerReloadLocked(ctx)
+	return m.triggerReloadLocked(ctx, false)
 }
 
-func (m *Manager) triggerReloadLocked(ctx context.Context) error {
+// ForceReload performs an unconditional full reload of the sing-box instance,
+// rebuilding listener bindings and verifying runtime ports even when the node
+// list did not change.
+func (m *Manager) ForceReload(ctx context.Context) error {
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+	if err := m.triggerReloadLocked(ctx, true); err != nil {
+		return err
+	}
+	return m.VerifyRuntime(ctx)
+}
+
+func (m *Manager) triggerReloadLocked(ctx context.Context, forceFull bool) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1587,7 +1637,7 @@ func (m *Manager) triggerReloadLocked(ctx context.Context) error {
 		return m.enterEmptyRuntime(cfgCopy)
 	}
 	if notStarted && (cfgCopy.Mode == "multi-port" || cfgCopy.Mode == "hybrid") {
-		if err := m.rebuildMultiPortAssignments(cfgCopy); err != nil {
+		if err := m.rebuildMultiPortAssignmentsWithOwned(cfgCopy, nil); err != nil {
 			return fmt.Errorf("rebuild multi-port assignments: %w", err)
 		}
 		if cfgCopy.FilePath() != "" {
@@ -1605,7 +1655,7 @@ func (m *Manager) triggerReloadLocked(ctx context.Context) error {
 		m.mu.Unlock()
 		return m.startLocked(ctx)
 	}
-	if canReconcileMultiPort(runtimeCfg, cfgCopy) {
+	if !forceFull && canReconcileMultiPort(runtimeCfg, cfgCopy) {
 		if err := m.reconcileMultiPort(runtimeCfg, cfgCopy); err == nil {
 			return nil
 		} else {
@@ -1730,7 +1780,16 @@ func (m *Manager) RebuildPortAssignments() error {
 		return errConfigUnavailable
 	}
 	backup := cloneNodes(m.cfg.Nodes)
-	if err := m.rebuildMultiPortAssignments(m.cfg); err != nil {
+	var owned map[uint16]bool
+	if m.currentBox != nil && m.runtimeCfg != nil && m.runtimeCfg.RequiresNodePorts() {
+		owned = make(map[uint16]bool, len(m.runtimeCfg.Nodes))
+		for _, n := range m.runtimeCfg.Nodes {
+			if n.Port > 0 {
+				owned[n.Port] = true
+			}
+		}
+	}
+	if err := m.rebuildMultiPortAssignmentsWithOwned(m.cfg, owned); err != nil {
 		return err
 	}
 	if m.cfg.FilePath() != "" {
@@ -1745,7 +1804,7 @@ func (m *Manager) RebuildPortAssignments() error {
 
 // --- Helper functions ---
 
-var portBindErrorRegex = regexp.MustCompile(`listen tcp[46]? \S+:(\d+): bind: (?:address already in use|Only one usage of each socket address)`)
+var portBindErrorRegex = regexp.MustCompile(`listen tcp[46]? \S+:(\d+): bind: (?:address already in use|Only one usage of each socket address|An attempt was made to access a socket in a way forbidden by its access permissions)`)
 
 // extractPortFromBindError extracts the port number from a bind error message.
 func extractPortFromBindError(err error) uint16 {
@@ -1754,8 +1813,10 @@ func extractPortFromBindError(err error) uint16 {
 	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Op == "listen" {
-		// Windows reports WSAEADDRINUSE rather than syscall.EADDRINUSE.
-		inUse := errors.Is(err, syscall.EADDRINUSE) || runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10048))
+		// Windows reports WSAEADDRINUSE (10048) for active listeners and
+		// WSAEACCES (10013) for excluded port ranges (e.g. Hyper-V / WSL2).
+		inUse := errors.Is(err, syscall.EADDRINUSE) ||
+			(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(10048)) || errors.Is(err, syscall.Errno(10013))))
 		if addr, ok := opErr.Addr.(*net.TCPAddr); ok && inUse && addr.Port > 0 && addr.Port <= 65535 {
 			return uint16(addr.Port)
 		}
@@ -2064,11 +2125,13 @@ func (m *Manager) assignSequentialPortsLocked() error {
 	if address == "" {
 		address = "0.0.0.0"
 	}
-	// Pre-snapshot of ports we currently hold — skip OS check on these.
-	mineSet := make(map[uint16]bool, len(m.cfg.Nodes))
-	for _, node := range m.cfg.Nodes {
-		if node.Port > 0 {
-			mineSet[node.Port] = true
+	// Only treat ports held by a currently running sing-box instance as owned.
+	mineSet := make(map[uint16]bool)
+	if m.currentBox != nil && m.runtimeCfg != nil && m.runtimeCfg.RequiresNodePorts() {
+		for _, node := range m.runtimeCfg.Nodes {
+			if node.Port > 0 {
+				mineSet[node.Port] = true
+			}
 		}
 	}
 	assigned := make(map[uint16]struct{}, len(m.cfg.Nodes))

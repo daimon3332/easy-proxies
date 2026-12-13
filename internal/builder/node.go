@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"easy_proxies/internal/config"
+	"easy_proxies/internal/outbound/dispatch"
+	poolout "easy_proxies/internal/outbound/pool"
 	"easy_proxies/internal/proxychain"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -148,11 +150,20 @@ func NodeTag(name string) string {
 	return sanitizeTag(name)
 }
 
+// ReservedSystemTags returns outbound tags owned by runtime system components
+// so user node names can never collide with and shadow them.
+func ReservedSystemTags() map[string]struct{} {
+	return map[string]struct{}{
+		poolout.Tag:  {},
+		dispatch.Tag: {},
+	}
+}
+
 // NodeTags assigns each node a unique outbound tag. Generated suffixes are
 // reserved too, so a node literally named "x-2" never collides with the
 // second "x". reserved holds tags already taken (e.g. chain hops).
 func NodeTags(nodes []config.NodeConfig, reserved map[string]struct{}) []string {
-	used := make(map[string]struct{}, len(nodes)+len(reserved))
+	used := ReservedSystemTags()
 	for tag := range reserved {
 		used[tag] = struct{}{}
 	}

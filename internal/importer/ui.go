@@ -45,6 +45,25 @@ func (s *Service) ListUINodes(query UINodeListQuery) (UINodeListResponse, error)
 }
 
 func (s *Service) syncRuntimePagePorts(nodes []ManagedNode) []ManagedNode {
+	if !s.requiresNodePorts() {
+		for i := range nodes {
+			if nodes[i].InPool || nodes[i].State == StateInPool {
+				nodes[i].Port = 0
+			}
+		}
+		return nodes
+	}
+	if s.store != nil {
+		for i := range nodes {
+			if !(nodes[i].InPool || nodes[i].State == StateInPool) || nodes[i].URI != "" {
+				continue
+			}
+			if stored, ok := s.store.GetNode(nodes[i].ID); ok {
+				nodes[i].URI = stored.URI
+				nodes[i].ChainProfileID = stored.ChainProfileID
+			}
+		}
+	}
 	resolver, ok := s.nodeMgr.(NodePortResolver)
 	if !ok {
 		return s.syncRuntimeNodes(nodes)

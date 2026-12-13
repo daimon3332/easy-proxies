@@ -90,6 +90,9 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		seen := make(map[string]struct{}, len(poolByRoute))
 		for _, n := range cfg.Nodes {
 			key := n.URI + "\x00" + n.ChainProfileID
+			if _, duplicate := seen[key]; duplicate {
+				continue
+			}
 			if pn, ok := poolByRoute[key]; ok {
 				if pn.Name != "" {
 					n.Name = pn.Name
@@ -207,25 +210,22 @@ func syncPoolRuntimePorts(store *importer.Store, poolNodes []importer.ManagedNod
 	if store == nil || len(poolNodes) == 0 {
 		return nil
 	}
+	if len(configNodes) != len(poolNodes) {
+		return fmt.Errorf("runtime node count mismatch: pool=%d config=%d", len(poolNodes), len(configNodes))
+	}
 	byRoute := make(map[string]config.NodeConfig, len(configNodes))
 	for _, node := range configNodes {
-		byRoute[node.URI+"\x00"+node.ChainProfileID] = node
+		key := node.URI + "\x00" + node.ChainProfileID
+		if _, duplicate := byRoute[key]; duplicate {
+			return fmt.Errorf("duplicate runtime route for pool node %q", node.Name)
+		}
+		byRoute[key] = node
 	}
-	updates := make([]importer.ManagedNode, 0)
 	for _, node := range poolNodes {
 		configured, ok := byRoute[node.URI+"\x00"+node.ChainProfileID]
 		if !ok || (requirePorts && configured.Port == 0) {
 			return fmt.Errorf("runtime port missing for pool node")
 		}
-		if node.Port == configured.Port && node.Name == configured.Name {
-			continue
-		}
-		node.Port = configured.Port
-		node.Name = configured.Name
-		updates = append(updates, node)
 	}
-	if len(updates) == 0 {
-		return nil
-	}
-	return store.UpsertNodes(updates)
+	return store.SyncPoolRuntimePorts(byRoute)
 }

@@ -169,6 +169,25 @@ func (s *Service) requiresNodePorts() bool {
 	return cfg.RequiresNodePorts()
 }
 
+func (s *Service) SyncRuntimePorts(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lister, ok := s.nodeMgr.(NodeLister)
+	if !ok {
+		return nil
+	}
+	configured, err := lister.ListConfigNodes(ctx)
+	if err != nil {
+		return fmt.Errorf("读取运行节点: %w", err)
+	}
+	byRoute := make(map[string]config.NodeConfig, len(configured))
+	for _, node := range configured {
+		byRoute[node.URI+"\x00"+node.ChainProfileID] = node
+	}
+	return s.store.SyncPoolRuntimePorts(byRoute)
+}
+
 func (s *Service) ChainProfiles() []proxychain.Profile {
 	if s == nil || s.tester == nil {
 		return nil
@@ -1352,7 +1371,7 @@ func (s *Service) applyStagedNodes(ctx context.Context, tagPrefix string, revisi
 	var created []ManagedNode
 	if promote && len(passedIDs) > 0 {
 		var err error
-		created, err = s.promoteManyContext(ctx, passedIDs, false)
+		created, err = s.promoteManyLocked(ctx, passedIDs, false)
 		if err != nil {
 			return 0, rollback(err)
 		}
@@ -1445,7 +1464,6 @@ func (s *Service) verifyAppliedRuntime(ctx context.Context) error {
 		byRoute[key] = node
 	}
 	requirePorts := s.requiresNodePorts()
-	updates := make([]ManagedNode, 0)
 	for _, node := range pool {
 		configuredNode, exists := byRoute[node.URI+"\x00"+node.ChainProfileID]
 		if !exists {
@@ -1454,16 +1472,9 @@ func (s *Service) verifyAppliedRuntime(ctx context.Context) error {
 		if requirePorts && configuredNode.Port == 0 {
 			return fmt.Errorf("运行配置包含无效端口")
 		}
-		if node.Port != configuredNode.Port || node.Name != configuredNode.Name {
-			node.Port = configuredNode.Port
-			node.Name = configuredNode.Name
-			updates = append(updates, node)
-		}
 	}
-	if len(updates) > 0 {
-		if err := s.store.UpsertNodes(updates); err != nil {
-			return fmt.Errorf("同步运行端口到节点池: %w", err)
-		}
+	if err := s.store.SyncPoolRuntimePorts(byRoute); err != nil {
+		return fmt.Errorf("同步运行端口到节点池: %w", err)
 	}
 	return nil
 }
@@ -3050,14 +3061,22 @@ func (s *Service) BatchTest(req BatchTestRequest) (BatchTestResponse, error) {
 
 	if req.PromotePassed {
 		promoted, err := s.PromoteMany(req.NodeIDs, false)
-		if err == nil && len(promoted) > 0 {
+		if err != nil {
+			return resp, err
+		}
+		if len(promoted) > 0 {
 			resp.Promoted += len(promoted)
 			changed = true
 			needReload = true
 		}
 	}
 	if needReload || (changed && (req.AutoReload || req.PromotePassed)) {
-		_ = s.nodeMgr.TriggerReload(context.Background())
+		if err := s.nodeMgr.TriggerReload(context.Background()); err != nil {
+			return resp, fmt.Errorf("重载运行配置失败: %w", err)
+		}
+		if err := s.SyncRuntimePorts(context.Background()); err != nil {
+			return resp, fmt.Errorf("运行核心已重载，但同步节点池端口失败: %w", err)
+		}
 	}
 	for _, id := range req.NodeIDs {
 		if node, ok := s.store.GetNode(id); ok {
@@ -3525,7 +3544,7 @@ func (s *Service) runBatchTestJob(ctx context.Context, jobID string, req BatchTe
 			return
 		}
 		s.updateJob(jobID, func(j *TestJob) { j.Phase = "promote" })
-		promoted, err := s.PromoteMany(req.NodeIDs, false)
+		promoted, err := s.promoteManyLocked(ctx, req.NodeIDs, false)
 		if err != nil {
 			finish(TestJobFinished, "protected", "节点入池失败，已保留检测前节点池: "+err.Error())
 			return
@@ -3657,6 +3676,9 @@ func failedNodeUpdateWithThreshold(node ManagedNode, lastErr string, threshold i
 }
 
 func (s *Service) Promote(nodeID string, autoReload bool) (ManagedNode, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
 	node, ok := s.store.GetNode(nodeID)
 	if !ok {
 		return ManagedNode{}, fmt.Errorf("节点 %s 不存在", nodeID)
@@ -3667,7 +3689,9 @@ func (s *Service) Promote(nodeID string, autoReload bool) (ManagedNode, error) {
 	if node.State != StatePassed {
 		return node, fmt.Errorf("节点尚未测速成功，不能加入节点池")
 	}
-	cn, err := s.nodeMgr.CreateNode(context.Background(), node.ToConfigNode())
+	beforeNode := node
+	ctx := context.Background()
+	cn, err := s.nodeMgr.CreateNode(ctx, node.ToConfigNode())
 	if err != nil {
 		if strings.Contains(err.Error(), "节点名称或端口已存在") {
 			_ = s.store.DeleteNode(nodeID)
@@ -3676,20 +3700,102 @@ func (s *Service) Promote(nodeID string, autoReload bool) (ManagedNode, error) {
 		return node, err
 	}
 	if _, err := s.store.MarkInPool(nodeID, cn.Port); err != nil {
+		if rbErr := s.rollbackPromotedConfig(ctx, []config.NodeConfig{cn}); rbErr != nil {
+			return node, fmt.Errorf("mark in pool: %w (回滚配置失败: %v)", err, rbErr)
+		}
 		return node, fmt.Errorf("mark in pool: %w", err)
 	}
 	if autoReload {
-		_ = s.nodeMgr.TriggerReload(context.Background())
+		if err := s.nodeMgr.TriggerReload(ctx); err != nil {
+			var rollbackErrs []string
+			var carrier rollbackErrorCarrier
+			if errors.As(err, &carrier) {
+				if rbErr := carrier.RollbackError(); rbErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Sprintf("底层运行配置回滚失败: %v", rbErr))
+				}
+			}
+			if storeErr := s.store.UpsertNode(beforeNode); storeErr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Sprintf("恢复节点记录失败: %v", storeErr))
+			}
+			if cfgErr := s.rollbackPromotedConfig(ctx, []config.NodeConfig{cn}); cfgErr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Sprintf("恢复运行配置失败: %v", cfgErr))
+			}
+			if len(rollbackErrs) > 0 {
+				return beforeNode, fmt.Errorf("重载运行配置失败，且回滚未完全成功(%s): %w", strings.Join(rollbackErrs, "; "), err)
+			}
+			return beforeNode, fmt.Errorf("重载运行配置失败，已恢复节点状态: %w", err)
+		}
+		if err := s.SyncRuntimePorts(ctx); err != nil {
+			n, _ := s.store.GetNode(nodeID)
+			return n, fmt.Errorf("运行核心已重载，但同步节点池端口失败: %w", err)
+		}
 	}
 	n, _ := s.store.GetNode(nodeID)
 	return n, nil
 }
 
-func (s *Service) PromoteMany(nodeIDs []string, autoReload bool) ([]ManagedNode, error) {
-	return s.promoteManyContext(context.Background(), nodeIDs, autoReload)
+type rollbackErrorCarrier interface {
+	RollbackError() error
 }
 
-func (s *Service) promoteManyContext(ctx context.Context, nodeIDs []string, autoReload bool) ([]ManagedNode, error) {
+func (s *Service) rollbackPromotedConfig(ctx context.Context, createdNodes []config.NodeConfig) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	byName := make(map[string]string, len(createdNodes))
+	cleanNames := make([]string, 0, len(createdNodes))
+	for _, node := range createdNodes {
+		name := strings.TrimSpace(node.Name)
+		if name == "" {
+			continue
+		}
+		if _, exists := byName[name]; exists {
+			continue
+		}
+		byName[name] = strings.TrimSpace(node.URI) + "\x00" + strings.TrimSpace(node.ChainProfileID)
+		cleanNames = append(cleanNames, name)
+	}
+	if len(cleanNames) == 0 {
+		return nil
+	}
+	toDelete := cleanNames
+	if lister, ok := s.nodeMgr.(NodeLister); ok {
+		configured, err := lister.ListConfigNodes(ctx)
+		if err != nil {
+			return fmt.Errorf("检查回滚配置节点: %w", err)
+		}
+		present := make(map[string]string, len(configured))
+		for _, node := range configured {
+			present[strings.TrimSpace(node.Name)] = strings.TrimSpace(node.URI) + "\x00" + strings.TrimSpace(node.ChainProfileID)
+		}
+		toDelete = make([]string, 0, len(cleanNames))
+		for _, name := range cleanNames {
+			wantRoute := byName[name]
+			gotRoute, ok := present[name]
+			if !ok {
+				continue
+			}
+			// Only remove when the route identity matches the node we created,
+			// so a restored pre-existing node sharing the same name is never deleted.
+			if wantRoute != "\x00" && gotRoute != wantRoute {
+				continue
+			}
+			toDelete = append(toDelete, name)
+		}
+		if len(toDelete) == 0 {
+			return nil
+		}
+	}
+	return s.deleteConfigNodesStrictContext(ctx, toDelete)
+}
+
+func (s *Service) PromoteMany(nodeIDs []string, autoReload bool) ([]ManagedNode, error) {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	return s.promoteManyLocked(context.Background(), nodeIDs, autoReload)
+}
+
+func (s *Service) promoteManyLocked(ctx context.Context, nodeIDs []string, autoReload bool) ([]ManagedNode, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -3704,11 +3810,13 @@ func (s *Service) promoteManyContext(ctx context.Context, nodeIDs []string, auto
 		usedNames[name] = struct{}{}
 	}
 	seenRoutes := make(map[string]struct{}, len(nodeIDs))
+	beforeNodes := make([]ManagedNode, 0, len(nodeIDs))
 	for _, id := range nodeIDs {
 		node, ok := s.store.GetNode(id)
 		if !ok || node.InPool || node.State == StateInPool || node.State != StatePassed {
 			continue
 		}
+		origNode := node
 		name := strings.TrimSpace(node.Name)
 		uri := strings.TrimSpace(node.URI)
 		if uri != "" {
@@ -3726,6 +3834,7 @@ func (s *Service) promoteManyContext(ctx context.Context, nodeIDs []string, auto
 		if name == "" {
 			name = taggedOriginalName(node.TagPrefix, node.OriginalName)
 		}
+		beforeNodes = append(beforeNodes, origNode)
 		node.Name = nextUniqueName(name, usedNames)
 		nodes = append(nodes, node)
 	}
@@ -3788,19 +3897,47 @@ func (s *Service) promoteManyContext(ctx context.Context, nodeIDs []string, auto
 		}
 	}
 
+	createdNodes := make([]config.NodeConfig, 0, len(created))
 	ports := make(map[string]uint16, len(created))
 	for i, cn := range created {
 		if i >= len(createdIDs) {
 			break
 		}
 		ports[createdIDs[i]] = cn.Port
+		createdNodes = append(createdNodes, cn)
 	}
 	updated, err := s.store.MarkInPoolMany(ports)
 	if err != nil {
+		if rbErr := s.rollbackPromotedConfig(ctx, createdNodes); rbErr != nil {
+			return nil, fmt.Errorf("mark in pool: %w (回滚配置失败: %v)", err, rbErr)
+		}
 		return nil, fmt.Errorf("mark in pool: %w", err)
 	}
 	if autoReload && len(updated) > 0 {
-		_ = s.nodeMgr.TriggerReload(ctx)
+		if err := s.nodeMgr.TriggerReload(ctx); err != nil {
+			var rollbackErrs []string
+			var carrier rollbackErrorCarrier
+			if errors.As(err, &carrier) {
+				if rbErr := carrier.RollbackError(); rbErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Sprintf("底层运行配置回滚失败: %v", rbErr))
+				}
+			}
+			if len(beforeNodes) > 0 {
+				if storeErr := s.store.UpsertNodes(beforeNodes); storeErr != nil {
+					rollbackErrs = append(rollbackErrs, fmt.Sprintf("恢复节点记录失败: %v", storeErr))
+				}
+			}
+			if cfgErr := s.rollbackPromotedConfig(ctx, createdNodes); cfgErr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Sprintf("恢复运行配置失败: %v", cfgErr))
+			}
+			if len(rollbackErrs) > 0 {
+				return nil, fmt.Errorf("重载运行配置失败，且回滚未完全成功(%s): %w", strings.Join(rollbackErrs, "; "), err)
+			}
+			return nil, fmt.Errorf("重载运行配置失败，已恢复节点状态: %w", err)
+		}
+		if err := s.SyncRuntimePorts(ctx); err != nil {
+			return updated, fmt.Errorf("运行核心已重载，但同步节点池端口失败: %w", err)
+		}
 	}
 	return updated, nil
 }
@@ -3880,7 +4017,9 @@ func (s *Service) Delete(nodeID string) error {
 	}
 	if node.InPool || node.State == StateInPool {
 		s.deleteConfigNodes([]string{node.Name})
-		_ = s.nodeMgr.TriggerReload(context.Background())
+		if err := s.nodeMgr.TriggerReload(context.Background()); err != nil {
+			return fmt.Errorf("重载运行配置失败: %w", err)
+		}
 	}
 	return s.store.DeleteNode(nodeID)
 }
@@ -3918,7 +4057,9 @@ func (s *Service) DeleteMany(nodeIDs []string) (int, error) {
 
 	if len(poolNames) > 0 {
 		s.deleteConfigNodes(poolNames)
-		_ = s.nodeMgr.TriggerReload(context.Background())
+		if err := s.nodeMgr.TriggerReload(context.Background()); err != nil {
+			return 0, fmt.Errorf("重载运行配置失败: %w", err)
+		}
 	}
 	if err := s.store.DeleteNodes(storeIDs); err != nil {
 		return 0, err
@@ -4403,7 +4544,7 @@ func (s *Service) Reorder(ids []string) error {
 	if err := reorderer.ReorderNodes(context.Background(), names); err != nil {
 		return err
 	}
-	return s.nodeMgr.TriggerReload(context.Background())
+	return s.reloadAndVerify(context.Background(), nil)
 }
 
 func (s *Service) Job(jobID string) (ImportJob, bool) {

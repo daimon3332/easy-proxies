@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -311,6 +312,160 @@ func TestIncrementalMultiPortReconcileKeepsBoxRunning(t *testing.T) {
 		t.Fatal("adding a node did not restart the sing-box instance")
 	}
 	assertListening(t, firstPort, true)
+}
+
+func TestVerifyRuntimeChecksSharedPoolListener(t *testing.T) {
+	shared, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedPort := uint16(shared.Addr().(*net.TCPAddr).Port)
+	manager := &Manager{cfg: &config.Config{
+		Mode:     "pool",
+		Listener: config.ListenerConfig{Address: "0.0.0.0", Port: sharedPort},
+		Nodes:    []config.NodeConfig{{Name: "pool-node", URI: "socks5://127.0.0.1:1080", Port: 0}},
+	}}
+	if err := manager.VerifyRuntime(context.Background()); err != nil {
+		t.Fatalf("VerifyRuntime(pool) with open shared listener: %v", err)
+	}
+	_ = shared.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	if err := manager.VerifyRuntime(ctx); err == nil {
+		t.Fatal("VerifyRuntime(pool) succeeded after closing shared listener")
+	}
+}
+
+func TestRebuildMultiPortAssignmentsClearsPortsInPoolMode(t *testing.T) {
+	manager := &Manager{}
+	cfg := &config.Config{
+		Mode:     "pool",
+		Listener: config.ListenerConfig{Address: "127.0.0.1", Port: 2323},
+		Nodes: []config.NodeConfig{
+			{Name: "a", URI: "socks5://127.0.0.1:1", Port: 24000},
+			{Name: "b", URI: "socks5://127.0.0.1:2", Port: 24001},
+		},
+	}
+	if err := manager.rebuildMultiPortAssignments(cfg); err != nil {
+		t.Fatalf("rebuildMultiPortAssignments(pool) error = %v", err)
+	}
+	for _, node := range cfg.Nodes {
+		if node.Port != 0 {
+			t.Fatalf("pool node %q still has port %d", node.Name, node.Port)
+		}
+	}
+}
+
+func TestForceReloadRebuildsBoxEvenWhenNodesUnchanged(t *testing.T) {
+	firstPort := freePort(t)
+	cfg := &config.Config{
+		Mode:      "multi-port",
+		MultiPort: config.MultiPortConfig{Address: "127.0.0.1", BasePort: firstPort},
+		LogLevel:  "error",
+		Nodes: []config.NodeConfig{
+			{Name: "runtime-a", URI: "socks5://127.0.0.1:1", Port: firstPort, Source: config.NodeSourceInline},
+		},
+	}
+	cfg.SetFilePath(filepath.Join(t.TempDir(), "config.yaml"))
+	if err := cfg.SaveFull(); err != nil {
+		t.Fatal(err)
+	}
+	manager := New(cfg, monitor.Config{Enabled: false})
+	ctx := context.Background()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	manager.mu.RLock()
+	initialBox := manager.currentBox
+	manager.mu.RUnlock()
+
+	if err := manager.ForceReload(ctx); err != nil {
+		t.Fatalf("ForceReload() error = %v", err)
+	}
+	manager.mu.RLock()
+	rebuiltBox := manager.currentBox
+	manager.mu.RUnlock()
+	if rebuiltBox == nil || rebuiltBox == initialBox {
+		t.Fatalf("ForceReload() did not rebuild sing-box instance")
+	}
+	assertListening(t, firstPort, true)
+}
+
+func TestExtractPortFromBindErrorRecognizesWindowsExcludedPort(t *testing.T) {
+	err := errors.New("listen tcp 127.0.0.1:24005: bind: An attempt was made to access a socket in a way forbidden by its access permissions.")
+	if got := extractPortFromBindError(err); got != 24005 {
+		t.Fatalf("extractPortFromBindError() = %d, want 24005", got)
+	}
+}
+
+func TestEmptyPoolStartPublishesActiveConfigToMonitorServer(t *testing.T) {
+	firstPort := freePort(t)
+	poolPort := freePort(t)
+	mgmtPort := freePort(t)
+	cfg := &config.Config{
+		Mode:       "multi-port",
+		Listener:   config.ListenerConfig{Address: "127.0.0.1", Port: poolPort},
+		MultiPort:  config.MultiPortConfig{Address: "127.0.0.1", BasePort: firstPort},
+		Management: config.ManagementConfig{Listen: fmt.Sprintf("127.0.0.1:%d", mgmtPort)},
+		LogLevel:   "error",
+	}
+	cfg.SetFilePath(filepath.Join(t.TempDir(), "config.yaml"))
+	if err := cfg.SaveFull(); err != nil {
+		t.Fatal(err)
+	}
+	manager := New(cfg, monitor.Config{Enabled: true, Listen: cfg.Management.Listen})
+	ctx := context.Background()
+	if err := manager.EnsureMonitor(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	if _, err := manager.CreateNode(ctx, config.NodeConfig{
+		Name: "first", URI: "socks5://127.0.0.1:1080", Source: config.NodeSourceInline,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.TriggerReload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Send a real HTTP PUT /api/settings to the monitor server so the test
+	// genuinely verifies that startLocked published the active m.cfg pointer
+	// (removing server.SetConfig(cfg) would mutate the stale pointer and fail).
+	settingsURL := fmt.Sprintf("http://%s/api/settings", cfg.Management.Listen)
+	body := fmt.Sprintf(`{"mode":"pool","listener":{"address":"127.0.0.1","port":%d}}`, poolPort)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, settingsURL, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("PUT /api/settings error = %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/settings status = %d, want 200", resp.StatusCode)
+	}
+
+	reloadURL := fmt.Sprintf("http://%s/api/reload", cfg.Management.Listen)
+	reloadReq, err := http.NewRequestWithContext(ctx, http.MethodPost, reloadURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadResp, err := (&http.Client{Timeout: 10 * time.Second}).Do(reloadReq)
+	if err != nil {
+		t.Fatalf("POST /api/reload error = %v", err)
+	}
+	reloadResp.Body.Close()
+	if reloadResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/reload status = %d, want 200", reloadResp.StatusCode)
+	}
+	if got := manager.CurrentConfig().Mode; got != "pool" {
+		t.Fatalf("active mode = %q, want pool", got)
+	}
+	assertListening(t, poolPort, true)
 }
 
 func freePort(t *testing.T) uint16 {

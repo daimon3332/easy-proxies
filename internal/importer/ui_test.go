@@ -1,11 +1,14 @@
 package importer
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"easy_proxies/internal/config"
 )
 
 func newUIService(t *testing.T, nodes []ManagedNode) *Service {
@@ -177,6 +180,87 @@ func TestUIPortPreviewAndBatchScopes(t *testing.T) {
 	}
 	if !reflect.DeepEqual(ids, []string{"candidate", "failed"}) {
 		t.Fatalf("unexpected scoped ids: %v", ids)
+	}
+}
+
+type uiPortResolverStub struct {
+	ports map[string]uint16
+	nodes []config.NodeConfig
+}
+
+func (s *uiPortResolverStub) CreateNode(_ context.Context, node config.NodeConfig) (config.NodeConfig, error) {
+	return node, nil
+}
+func (s *uiPortResolverStub) TriggerReload(context.Context) error { return nil }
+func (s *uiPortResolverStub) ResolveNodePorts(_ context.Context, keys []string) (map[string]uint16, error) {
+	out := make(map[string]uint16, len(keys))
+	for _, key := range keys {
+		if port, ok := s.ports[key]; ok {
+			out[key] = port
+		}
+	}
+	return out, nil
+}
+func (s *uiPortResolverStub) ListConfigNodes(context.Context) ([]config.NodeConfig, error) {
+	return append([]config.NodeConfig(nil), s.nodes...), nil
+}
+func (s *uiPortResolverStub) ReorderNodes(_ context.Context, names []string) error {
+	byName := make(map[string]config.NodeConfig, len(s.nodes))
+	for _, n := range s.nodes {
+		byName[n.Name] = n
+	}
+	reordered := make([]config.NodeConfig, 0, len(names))
+	for i, name := range names {
+		n := byName[name]
+		n.Port = uint16(24000 + i)
+		reordered = append(reordered, n)
+	}
+	s.nodes = reordered
+	return nil
+}
+
+func TestListUINodesResolvesRuntimePortsAndReorderPersistsToStore(t *testing.T) {
+	store, err := newTestStore(t, filepath.Join(t.TempDir(), "managed_nodes.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1 := ManagedNode{ID: "n1", URI: "socks5://127.0.0.1:1001", Name: "node-a", Port: 24000, Order: 0, InPool: true, State: StateInPool}
+	n2 := ManagedNode{ID: "n2", URI: "socks5://127.0.0.1:1002", Name: "node-b", Port: 24001, Order: 1, InPool: true, State: StateInPool}
+	if err := store.UpsertNodes([]ManagedNode{n1, n2}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &uiPortResolverStub{
+		ports: map[string]uint16{
+			n1.URI + "\x00": 24099,
+			n2.URI + "\x00": 24098,
+		},
+		nodes: []config.NodeConfig{
+			{Name: n1.Name, URI: n1.URI, Port: 24000},
+			{Name: n2.Name, URI: n2.URI, Port: 24001},
+		},
+	}
+	svc := NewService(store, nil, mgr)
+
+	page, err := svc.ListUINodes(UINodeListQuery{Scope: "pool", Page: 1, PageSize: 10, Sort: "port", Order: "asc"})
+	if err != nil {
+		t.Fatalf("ListUINodes() error = %v", err)
+	}
+	if len(page.Items) != 2 || page.Items[0].Port != 24099 || page.Items[1].Port != 24098 {
+		t.Fatalf("ListUINodes() did not resolve runtime ports: %#v", page.Items)
+	}
+	raw, _ := json.Marshal(page)
+	if containsAny(string(raw), "127.0.0.1:1001", "127.0.0.1:1002") {
+		t.Fatalf("ListUINodes() leaked URI into JSON response: %s", raw)
+	}
+
+	// Reorder [n2, n1] -> n2 gets 24000, n1 gets 24001; both must be persisted to SQLite!
+	if err := svc.Reorder([]string{"n2", "n1"}); err != nil {
+		t.Fatalf("Reorder() error = %v", err)
+	}
+	gotN1, _ := store.GetNode("n1")
+	gotN2, _ := store.GetNode("n2")
+	if gotN2.Port != 24000 || gotN1.Port != 24001 {
+		t.Fatalf("Reorder() did not persist updated ports to store: n2=%d n1=%d", gotN2.Port, gotN1.Port)
 	}
 }
 

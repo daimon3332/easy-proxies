@@ -92,3 +92,16 @@ func TestBuildMultiPortGivesEveryNodeAListenerWhenSuffixTagsCollide(t *testing.T
 		t.Fatalf("NodeTags() = %v", got)
 	}
 }
+
+func TestNodeTagsReservesSystemOutboundTags(t *testing.T) {
+	nodes := []config.NodeConfig{
+		{Name: "proxy-pool", URI: "http://127.0.0.1:18001", Port: 12001},
+		{Name: "multi-port-dispatch", URI: "http://127.0.0.1:18002", Port: 12002},
+	}
+	tags := NodeTags(nodes, nil)
+	for i, tag := range tags {
+		if tag == "proxy-pool" || tag == "multi-port-dispatch" {
+			t.Fatalf("NodeTags()[%d] = %q collided with reserved system tag", i, tag)
+		}
+	}
+}

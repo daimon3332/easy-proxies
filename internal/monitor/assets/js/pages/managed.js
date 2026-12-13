@@ -479,6 +479,7 @@ function poolActionBar(){
   return `<span class="head-label">显示排序</span><div class="segmented" role="group" aria-label="节点池显示排序">
       ${poolSortButton('port','端口')}${poolSortButton('country','国家')}${poolSortButton('tag','标签')}${poolSortButton('latency','延迟')}
     </div>
+    <button class="btn secondary" id="reloadPoolPortsBtn" type="button" onclick="reloadPoolPorts()" ${S.reloadingPorts?'disabled':''}>${icon('refresh','sm')}${S.reloadingPorts?'重载中...':'重载端口'}</button>
     <details class="row-menu"><summary class="btn">${icon('network','sm')}重排端口</summary><div class="row-menu-panel">
       <div class="menu-label">按顺序重新分配端口</div>
       <button class="btn small" onclick="saveGroupedOrderMode('country')">按国家重排</button>
@@ -566,13 +567,38 @@ async function saveGroupedOrder(){
   if(!ids.length){toast('池内没有可排序节点','err');return}
   try{await api('/api/nodes/order',{method:'PUT',body:JSON.stringify({order:ids})});toast('分组排序已保存，核心已按新端口顺序重载');await refresh()}catch(err){toast(err.message,'err')}
 }
+async function reloadPoolPorts(){
+  if(S.reloadingPorts)return;
+  S.reloadingPorts=true;
+  setActionStatus('正在重建并验证运行端口...');
+  renderManaged(S.page);
+  try{
+    await api('/api/reload',{method:'POST'});
+    setActionStatus('端口已重载并验证通过','ok');
+    toast('端口已重载并验证通过');
+    await refresh();
+  }catch(err){
+    setActionStatus('重载端口失败：'+err.message,'err');
+    toast(err.message,'err');
+  }finally{
+    S.reloadingPorts=false;
+    if(S.page==='pool')renderManaged(S.page);
+  }
+}
 async function saveGroupedOrderMode(mode){
+  qsa('details.row-menu[open]').forEach(menu=>menu.removeAttribute('open'));
   S.poolOrderMode=mode;
+  setActionStatus('正在按新顺序重排并重载端口...');
+  renderManaged(S.page);
   try{
     await api('/api/ui/pool-order',{method:'POST',body:JSON.stringify({mode})});
+    setActionStatus('节点池端口顺序已重排，核心已重载','ok');
     toast('节点池端口顺序已重排，核心已重载');
     await refresh();
-  }catch(err){toast(err.message,'err')}
+  }catch(err){
+    setActionStatus('重排端口失败：'+err.message,'err');
+    toast(err.message,'err');
+  }
 }
 async function probeAll(){
   try{

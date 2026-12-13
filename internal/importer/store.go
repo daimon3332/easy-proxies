@@ -6,6 +6,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"easy_proxies/internal/config"
 )
 
 const (
@@ -231,6 +233,52 @@ func (s *Store) UpsertNodes(nodes []ManagedNode) error {
 			} else {
 				delete(s.nodes, id)
 			}
+		}
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// SyncPoolRuntimePorts atomically updates Port and Name for currently pooled
+// nodes matching byRoute without resurrecting concurrently deleted nodes or
+// overwriting unrelated concurrent mutations (latency, country, sources, etc.).
+func (s *Store) SyncPoolRuntimePorts(byRoute map[string]config.NodeConfig) error {
+	if s == nil {
+		return nil
+	}
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	s.mu.Lock()
+	now := time.Now()
+	previous := make(map[string]ManagedNode)
+	changed := make([]ManagedNode, 0)
+	for id, node := range s.nodes {
+		if !node.InPool && node.State != StateInPool {
+			continue
+		}
+		configured, exists := byRoute[node.URI+"\x00"+node.ChainProfileID]
+		if !exists {
+			continue
+		}
+		if node.Port == configured.Port && node.Name == configured.Name {
+			continue
+		}
+		previous[id] = node
+		node.Port = configured.Port
+		node.Name = configured.Name
+		node.UpdatedAt = now
+		s.nodes[id] = node
+		changed = append(changed, node)
+	}
+	s.mu.Unlock()
+	if len(changed) == 0 {
+		return nil
+	}
+	if err := s.db.upsertNodes(changed); err != nil {
+		s.mu.Lock()
+		for id, node := range previous {
+			s.nodes[id] = node
 		}
 		s.mu.Unlock()
 		return err

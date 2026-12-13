@@ -153,7 +153,6 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		server.SetBackupService(backup.NewService(cfg, nodeStore, boxMgr, subMgr, importSvc))
 	}
 
-	coreStarted := false
 	runtimeStarted := time.Now()
 	if len(cfg.Nodes) == 0 {
 		fmt.Println("No pool nodes configured; WebUI is available for importing nodes.")
@@ -161,7 +160,6 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		if err := boxMgr.Start(ctx); err != nil {
 			return fmt.Errorf("start box manager: %w", err)
 		}
-		coreStarted = true
 	}
 	boxMgr.SetStartupTimings(map[string]int64{
 		"monitor":     monitorDuration.Milliseconds(),
@@ -170,8 +168,9 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		"total":       time.Since(startupStarted).Milliseconds(),
 	})
 
-	// Start refresh loop only after the initial sing-box instance is ready.
-	if coreStarted && cfg.SubscriptionRefresh.Enabled && len(cfg.Subscriptions) > 0 {
+	// Start refresh loop whenever auto-refresh is enabled (including empty-pool
+	// startup so scheduled refresh can populate or recover the pool).
+	if cfg.SubscriptionRefresh.Enabled {
 		subMgr.Start()
 	}
 

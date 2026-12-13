@@ -52,7 +52,7 @@ function toggleVerificationTarget(scope,targetID){
   renderSettings();
 }
 function subscriptionConfigPayload(overrides={}){
-  return {enabled:S.subConfig?.enabled!==false,interval:S.subConfig?.interval||'24h',subscriptions:S.subConfig?.subscriptions||[],...verificationPolicy('refresh'),...overrides};
+  return {enabled:!!S.subConfig?.enabled,interval:S.subConfig?.interval||'24h',subscriptions:S.subConfig?.subscriptions||[],...verificationPolicy('refresh'),...overrides};
 }
 function setConnectivityTimeout(value){
   const parsed=parseConnectivityTimeout(value);

@@ -495,14 +495,20 @@ func (s *Server) handleImportSources(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) clearSubscriptionURLs() error {
-	enabled := true
+	s.subOpMu.Lock()
+	defer s.subOpMu.Unlock()
+	enabled := false
 	interval := 24 * time.Hour
+	test204 := true
+	var siteTargets []string
 	s.cfgMu.Lock()
 	if s.cfgSrc != nil {
 		enabled = s.cfgSrc.SubscriptionRefresh.Enabled
 		if s.cfgSrc.SubscriptionRefresh.Interval > 0 {
 			interval = s.cfgSrc.SubscriptionRefresh.Interval
 		}
+		test204 = s.cfgSrc.SubscriptionRefresh.Test204Enabled()
+		siteTargets = append([]string(nil), s.cfgSrc.SubscriptionRefresh.SiteTargets...)
 		s.cfgSrc.Subscriptions = nil
 		if err := s.cfgSrc.SaveSettings(); err != nil {
 			s.cfgMu.Unlock()
@@ -511,6 +517,10 @@ func (s *Server) clearSubscriptionURLs() error {
 	}
 	s.cfgMu.Unlock()
 	if s.subRefresher != nil {
+		if updater, ok := s.subRefresher.(SubscriptionScheduleUpdater); ok {
+			updater.ApplyScheduleConfig(nil, enabled, interval, test204, siteTargets, false)
+			return nil
+		}
 		return s.subRefresher.UpdateConfigAndRefresh(nil, enabled, interval)
 	}
 	return nil

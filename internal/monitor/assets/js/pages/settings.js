@@ -120,7 +120,7 @@ function chainBindingLabel(source){
 function renderSettings(){
   const s=S.settings||{};
   const listener=s.listener||{},multi=s.multi_port||{},pool=s.pool||{},management=s.management||{};
-  const sub=S.subConfig||{subscriptions:[],enabled:true,interval:'24h'};
+  const sub=S.subConfig||{subscriptions:[],enabled:false,interval:'24h'};
   const sources=S.importSources||[];
   const webdav=S.webdav||{address:'',username:'',password:'',folder:'/easy_proxies'};
   const webdavFiles=S.webdavFiles||[];
@@ -201,7 +201,7 @@ function renderSettings(){
         </div>
         <div class="settings-section-body">
           <div id="refreshStatusHost">${refreshStatusHTML(S.refreshJob)}</div>
-          <label class="toggle-row"><input id="subEnabled" type="checkbox" ${sub.enabled!==false?'checked':''} style="width:auto"><div><strong>启用自动刷新</strong></div></label>
+          <label class="toggle-row"><input id="subEnabled" type="checkbox" ${sub.enabled?'checked':''} style="width:auto"><div><strong>启用自动刷新</strong></div></label>
           ${verificationPolicyHTML('refresh',sub.test_204!==false,new Set(sub.site_targets||[]),refreshing)}
           <div class="time-grid">
             <div class="field"><label>天</label><input id="subDays" type="number" min="0" value="${interval.days}"></div>
@@ -432,10 +432,13 @@ function durationParts(v){
   if(days===0&&hours===0&&minutes===0)days=1;
   return {days,hours,minutes};
 }
-function subscriptionInterval(){
+function subscriptionIntervalMinutes(){
   const d=Number(qs('#subDays')?.value)||0,h=Number(qs('#subHours')?.value)||0,m=Number(qs('#subMinutes')?.value)||0;
-  const totalMinutes=d*24*60+h*60+m;
-  if(totalMinutes<=0)return '24h';
+  return d*24*60+h*60+m;
+}
+function subscriptionInterval(){
+  const totalMinutes=subscriptionIntervalMinutes();
+  if(totalMinutes<=0)return '0m';
   if(totalMinutes%60===0)return `${Math.floor(totalMinutes/60)}h`;
   const hh=Math.floor(totalMinutes/60),mm=totalMinutes%60;
   return `${hh}h${mm}m`;
@@ -443,6 +446,7 @@ function subscriptionInterval(){
 async function saveAutoRefresh(){
   const policy=verificationPolicy('refresh');
   if(!verificationPolicyValid(policy))return;
+  if(subscriptionIntervalMinutes()<5){toast('自动刷新间隔不能少于 5 分钟','err');return}
   const body=subscriptionConfigPayload({enabled:qs('#subEnabled').checked,interval:subscriptionInterval(),refresh:false});
   try{S.subConfig=await api('/api/subscription/config',{method:'PUT',body:JSON.stringify(body)});toast('订阅自动刷新设置已保存');renderSettings()}catch(err){toast(err.message,'err')}
 }

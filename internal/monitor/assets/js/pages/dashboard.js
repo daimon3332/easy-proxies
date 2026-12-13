@@ -82,7 +82,7 @@ function compositionHTML(items,total){
 function subscriptionPanelHTML(){
   const sub=S.subConfig||{},status=S.subStatus||{};
   const urls=(sub.subscriptions||[]).length,sources=(S.importSources||[]).filter(source=>source.refreshable).length;
-  const enabled=sub.enabled!==false&&urls>0;
+  const enabled=typeof status.enabled==='boolean'?status.enabled:(!!sub.enabled&&(urls>0||sources>0));
   const next=validTime(status.next_refresh),last=validTime(status.last_refresh);
   const job=S.refreshJob;
   return `<div class="kv">

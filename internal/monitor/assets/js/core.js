@@ -472,13 +472,13 @@ async function loadSettings(request){
   S.settings=settings;
 }
 async function loadSubscriptionConfig(request){
-  const sub=await api('/api/subscription/config',{signal:request?.signal}).catch(err=>{if(isAbortError(err))throw err;return {subscriptions:[],enabled:true,interval:'24h'}});
+  const sub=await api('/api/subscription/config',{signal:request?.signal}).catch(err=>{if(isAbortError(err))throw err;return {subscriptions:[],enabled:false,interval:'24h'}});
   if(!isCurrentPageRequest(request))return null;
   sub.subscriptions=Array.isArray(sub.subscriptions)?sub.subscriptions:[];
   sub.test_204=sub.test_204!==false;
   sub.site_targets=Array.isArray(sub.site_targets)?sub.site_targets.filter(id=>VERIFICATION_TARGETS.some(target=>target.id===id)):[];
-  if(!sub.subscriptions.length && (!sub.interval || sub.interval==='1h0m0s' || sub.interval==='1h'))sub.interval='24h';
-  if(sub.enabled===undefined || !sub.subscriptions.length)sub.enabled=true;
+  if(!sub.interval)sub.interval='24h';
+  sub.enabled=!!sub.enabled;
   S.subConfig=sub;
 }
 async function loadImportSources(request){

@@ -49,6 +49,17 @@ type Manager struct {
 	boxMgr  *boxmgr.Manager
 	logger  Logger
 
+	// Independent schedule snapshot so boxmgr config swaps never leave
+	// subscription refresh reading stale policy or overwriting newer settings.
+	subscriptions      []string
+	autoEnabled        bool
+	interval           time.Duration
+	test204            bool
+	siteTargets        []string
+	timeout            time.Duration
+	healthCheckTimeout time.Duration
+	skipCertVerify     bool
+
 	status          monitor.SubscriptionStatus
 	ctx             context.Context
 	cancel          context.CancelFunc
@@ -65,6 +76,10 @@ type SourceRefresher interface {
 	StartRefreshSources(key string) (string, error)
 	StartRefreshSourcesWithPolicy(key string, test204 *bool, siteTargets []string) (string, error)
 	GetRefreshJob(jobID string) (importer.SourceRefreshJob, bool)
+}
+
+type managedSourceLister interface {
+	ListImportSources() ([]importer.ImportSourceSummary, error)
 }
 
 const defaultFetchConcurrency = 4
@@ -85,6 +100,7 @@ func New(cfg *config.Config, boxMgr *boxmgr.Manager, opts ...Option) *Manager {
 		cancel:        cancel,
 		manualRefresh: make(chan struct{}, 1),
 	}
+	m.snapshotFromConfigLocked(cfg)
 	for _, opt := range opts {
 		opt(m)
 	}
@@ -92,6 +108,40 @@ func New(cfg *config.Config, boxMgr *boxmgr.Manager, opts ...Option) *Manager {
 		m.logger = defaultLogger{}
 	}
 	return m
+}
+
+func (m *Manager) snapshotFromConfigLocked(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	m.subscriptions = append([]string(nil), cfg.Subscriptions...)
+	m.autoEnabled = cfg.SubscriptionRefresh.Enabled
+	m.interval = cfg.SubscriptionRefresh.Interval
+	m.test204 = cfg.SubscriptionRefresh.Test204Enabled()
+	m.siteTargets = append([]string(nil), cfg.SubscriptionRefresh.SiteTargets...)
+	m.timeout = cfg.SubscriptionRefresh.Timeout
+	m.healthCheckTimeout = cfg.SubscriptionRefresh.HealthCheckTimeout
+	m.skipCertVerify = cfg.SkipCertVerify
+}
+
+func (m *Manager) hasManagedRefreshSources() bool {
+	m.mu.RLock()
+	refresher := m.sourceRefresher
+	m.mu.RUnlock()
+	lister, ok := refresher.(managedSourceLister)
+	if !ok {
+		return false
+	}
+	sources, err := lister.ListImportSources()
+	if err != nil {
+		return false
+	}
+	for _, src := range sources {
+		if src.Refreshable {
+			return true
+		}
+	}
+	return false
 }
 
 // Start begins the periodic refresh loop.
@@ -103,18 +153,14 @@ func (m *Manager) Start() {
 	if m.stopped || m.loopDone != nil {
 		return
 	}
-	if !m.baseCfg.SubscriptionRefresh.Enabled {
+	if !m.autoEnabled || m.interval <= 0 {
+		m.status.Enabled = false
+		m.status.NextRefresh = time.Time{}
 		m.logger.Infof("subscription refresh disabled")
 		return
 	}
-	if len(m.baseCfg.Subscriptions) == 0 {
-		m.logger.Infof("no subscriptions configured, refresh disabled")
-		return
-	}
 
-	interval := m.baseCfg.SubscriptionRefresh.Interval
-	m.logger.Infof("starting subscription refresh, interval: %s", interval)
-
+	m.logger.Infof("starting subscription refresh, interval: %s", m.interval)
 	m.startLoopLocked()
 }
 
@@ -124,14 +170,23 @@ func (m *Manager) Stop() {
 	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
 	m.stopped = true
+	m.status.Enabled = false
+	m.status.NextRefresh = time.Time{}
 	m.mu.Unlock()
 	m.stopLoopLocked()
 }
 
 func (m *Manager) startLoopLocked() {
 	ctx, manual := m.ctx, m.manualRefresh
-	interval := m.baseCfg.SubscriptionRefresh.Interval
-	enabled := m.baseCfg.SubscriptionRefresh.Enabled
+	interval := m.interval
+	enabled := m.autoEnabled
+	if enabled && interval > 0 {
+		m.status.Enabled = true
+		m.status.NextRefresh = time.Now().Add(interval)
+	} else {
+		m.status.Enabled = false
+		m.status.NextRefresh = time.Time{}
+	}
 	done := make(chan struct{})
 	m.loopDone = done
 	go func() {
@@ -163,10 +218,17 @@ func (m *Manager) SetSourceRefresher(refresher SourceRefresher) {
 
 // UpdateConfig hot-reloads subscription URLs and refresh settings without restart.
 func (m *Manager) UpdateConfig(urls []string, enabled bool, interval time.Duration) {
-	m.updateConfig(urls, enabled, interval)
+	m.updateConfig(urls, enabled, interval, false, false, nil, true, true)
 }
 
-func (m *Manager) updateConfig(urls []string, enabled bool, interval time.Duration) (context.Context, int) {
+// ApplyScheduleConfig hot-reloads schedule settings and verification policy
+// without re-saving baseCfg to disk (the HTTP handler already persisted the
+// authoritative config). triggerNow controls whether an immediate refresh runs.
+func (m *Manager) ApplyScheduleConfig(urls []string, enabled bool, interval time.Duration, test204 bool, siteTargets []string, triggerNow bool) {
+	m.updateConfig(urls, enabled, interval, true, test204, siteTargets, triggerNow, false)
+}
+
+func (m *Manager) updateConfig(urls []string, enabled bool, interval time.Duration, updatePolicy, test204 bool, siteTargets []string, triggerNow, saveBaseCfg bool) (context.Context, int) {
 	m.lifecycleMu.Lock()
 	defer m.lifecycleMu.Unlock()
 	m.mu.RLock()
@@ -177,41 +239,67 @@ func (m *Manager) updateConfig(urls []string, enabled bool, interval time.Durati
 		return baseCtx, startCount
 	}
 	m.stopLoopLocked()
+	hasManaged := m.hasManagedRefreshSources()
+
 	m.mu.Lock()
-	m.baseCfg.Subscriptions = append([]string(nil), urls...)
-	m.baseCfg.SubscriptionRefresh.Enabled = enabled
+	m.subscriptions = append([]string(nil), urls...)
+	m.autoEnabled = enabled
 	if interval > 0 {
-		m.baseCfg.SubscriptionRefresh.Interval = interval
+		m.interval = interval
+	}
+	if updatePolicy {
+		m.test204 = test204
+		m.siteTargets = append([]string(nil), siteTargets...)
+	}
+	if saveBaseCfg && m.baseCfg != nil {
+		m.baseCfg.Subscriptions = append([]string(nil), m.subscriptions...)
+		m.baseCfg.SubscriptionRefresh.Enabled = m.autoEnabled
+		if m.interval > 0 {
+			m.baseCfg.SubscriptionRefresh.Interval = m.interval
+		}
+		if updatePolicy {
+			v := test204
+			m.baseCfg.SubscriptionRefresh.Test204 = &v
+			m.baseCfg.SubscriptionRefresh.SiteTargets = append([]string(nil), m.siteTargets...)
+		}
 	}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.manualRefresh = make(chan struct{}, 1)
 	baseCtx, startCount = m.ctx, m.status.RefreshCount
 	cfg := m.baseCfg
-	interval = cfg.SubscriptionRefresh.Interval
+	effectiveInterval := m.interval
 	manual := m.manualRefresh
+	hasWork := len(m.subscriptions) > 0 || hasManaged
+	shouldRunLoop := (m.autoEnabled && effectiveInterval > 0) || hasWork
+	if !m.autoEnabled || effectiveInterval <= 0 {
+		m.status.Enabled = false
+		m.status.NextRefresh = time.Time{}
+	}
 	m.mu.Unlock()
 
-	if err := cfg.SaveSettings(); err != nil {
-		m.logger.Errorf("failed to save subscription config: %v", err)
+	if saveBaseCfg && cfg != nil {
+		if err := cfg.SaveSettings(); err != nil {
+			m.logger.Errorf("failed to save subscription config: %v", err)
+		}
 	}
-	if len(urls) == 0 {
-		m.logger.Infof("no subscription URLs configured, skipping refresh")
+	if !shouldRunLoop {
+		m.logger.Infof("auto-refresh disabled and no sources configured, scheduler idle")
 		return baseCtx, startCount
 	}
 
-	// Always start the refresh loop to handle the immediate refresh signal
-	m.logger.Infof("subscription config updated: %d URLs, enabled=%v, interval=%s", len(urls), enabled, interval)
+	m.logger.Infof("subscription config updated: %d URLs, managed=%v, enabled=%v, interval=%s, triggerNow=%v",
+		len(urls), hasManaged, enabled, effectiveInterval, triggerNow)
 	m.mu.Lock()
 	m.startLoopLocked()
 	m.mu.Unlock()
 
-	// Always trigger an immediate fetch when URLs are provided,
-	// regardless of the "enabled" flag (which only controls periodic auto-refresh)
-	select {
-	case manual <- struct{}{}:
-		m.logger.Infof("triggered immediate refresh after config update")
-	default:
-		// A refresh is already pending
+	if triggerNow && hasWork {
+		select {
+		case manual <- struct{}{}:
+			m.logger.Infof("triggered immediate refresh after config update")
+		default:
+			// A refresh is already pending
+		}
 	}
 	return baseCtx, startCount
 }
@@ -229,12 +317,16 @@ func (m *Manager) ApplyRestoredConfig(restored *config.Config) {
 		return
 	}
 	m.stopLoopLocked()
+	hasManaged := m.hasManagedRefreshSources()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.baseCfg = restored
+	m.snapshotFromConfigLocked(restored)
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.manualRefresh = make(chan struct{}, 1)
-	if len(restored.Subscriptions) > 0 {
+	m.status.Enabled = false
+	m.status.NextRefresh = time.Time{}
+	if (m.autoEnabled && m.interval > 0) || len(m.subscriptions) > 0 || hasManaged {
 		m.startLoopLocked()
 	}
 }
@@ -243,16 +335,16 @@ func (m *Manager) ApplyRestoredConfig(restored *config.Config) {
 // the first refresh to complete before returning. This ensures the caller (WebUI API)
 // can confirm the update took effect.
 func (m *Manager) UpdateConfigAndRefresh(urls []string, enabled bool, interval time.Duration) error {
-	baseCtx, startCount := m.updateConfig(urls, enabled, interval)
+	baseCtx, startCount := m.updateConfig(urls, enabled, interval, false, false, nil, true, true)
 
-	if len(urls) == 0 {
+	if len(urls) == 0 && !m.hasManagedRefreshSources() {
 		return nil
 	}
 
 	// Wait for the refresh triggered by UpdateConfig to complete
 	m.mu.RLock()
-	timeout := m.baseCfg.SubscriptionRefresh.Timeout
-	healthTimeout := m.baseCfg.SubscriptionRefresh.HealthCheckTimeout
+	timeout := m.timeout
+	healthTimeout := m.healthCheckTimeout
 	m.mu.RUnlock()
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -283,12 +375,22 @@ func (m *Manager) UpdateConfigAndRefresh(urls []string, enabled bool, interval t
 
 // RefreshNow triggers an immediate refresh.
 func (m *Manager) RefreshNow() error {
-	m.mu.RLock()
+	m.lifecycleMu.Lock()
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		m.lifecycleMu.Unlock()
+		return context.Canceled
+	}
+	if m.loopDone == nil {
+		m.startLoopLocked()
+	}
 	baseCtx, manual := m.ctx, m.manualRefresh
-	timeout := m.baseCfg.SubscriptionRefresh.Timeout
-	healthTimeout := m.baseCfg.SubscriptionRefresh.HealthCheckTimeout
+	timeout := m.timeout
+	healthTimeout := m.healthCheckTimeout
 	startCount := m.status.RefreshCount
-	m.mu.RUnlock()
+	m.mu.Unlock()
+	m.lifecycleMu.Unlock()
 	select {
 	case <-baseCtx.Done():
 		return baseCtx.Err()
@@ -412,6 +514,14 @@ func (m *Manager) doRefresh(ctx context.Context) {
 		return
 	}
 
+	m.mu.RLock()
+	hasLegacyURLs := len(m.subscriptions) > 0
+	m.mu.RUnlock()
+	if !hasLegacyURLs {
+		m.logger.Infof("no subscriptions or refreshable sources configured, skipping tick")
+		return
+	}
+
 	// Fetch nodes from all subscriptions
 	nodes, err := m.fetchAllSubscriptions(ctx)
 	if ctx.Err() != nil {
@@ -476,8 +586,8 @@ func (m *Manager) doRefresh(ctx context.Context) {
 func (m *Manager) refreshManagedSources(ctx context.Context) (bool, error) {
 	m.mu.RLock()
 	refresher := m.sourceRefresher
-	test204Enabled := m.baseCfg.SubscriptionRefresh.Test204Enabled()
-	siteTargets := append([]string(nil), m.baseCfg.SubscriptionRefresh.SiteTargets...)
+	test204Enabled := m.test204
+	siteTargets := append([]string(nil), m.siteTargets...)
 	m.mu.RUnlock()
 	if refresher == nil {
 		return false, nil
@@ -621,10 +731,16 @@ func (m *Manager) MarkNodesModified() {
 // fetchAllSubscriptions fetches nodes from all configured subscription URLs.
 func (m *Manager) fetchAllSubscriptions(ctx context.Context) ([]config.NodeConfig, error) {
 	m.mu.RLock()
-	urls := append([]string(nil), m.baseCfg.Subscriptions...)
-	timeout := m.baseCfg.SubscriptionRefresh.Timeout
-	skipTLSVerify := m.baseCfg.SkipCertVerify
+	urls := append([]string(nil), m.subscriptions...)
+	timeout := m.timeout
+	skipTLSVerify := m.skipCertVerify
+	boxMgr := m.boxMgr
 	m.mu.RUnlock()
+	if boxMgr != nil {
+		if cfg := boxMgr.CurrentConfig(); cfg != nil {
+			skipTLSVerify = cfg.SkipCertVerify
+		}
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -658,8 +774,14 @@ func (m *Manager) fetchAllSubscriptions(ctx context.Context) ([]config.NodeConfi
 func (m *Manager) fetchSubscription(subURL string, timeout time.Duration) ([]config.NodeConfig, error) {
 	m.mu.RLock()
 	ctx := m.ctx
-	skipTLSVerify := m.baseCfg.SkipCertVerify
+	skipTLSVerify := m.skipCertVerify
+	boxMgr := m.boxMgr
 	m.mu.RUnlock()
+	if boxMgr != nil {
+		if cfg := boxMgr.CurrentConfig(); cfg != nil {
+			skipTLSVerify = cfg.SkipCertVerify
+		}
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

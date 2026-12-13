@@ -177,3 +177,147 @@ func TestStartIsIdempotentAndReconfigureReplacesLoop(t *testing.T) {
 		t.Fatal("refresh loop is still running after Stop")
 	}
 }
+
+type managedSourceCounterRefresher struct {
+	fakeSourceRefresher
+	sources []importer.ImportSourceSummary
+}
+
+func (f *managedSourceCounterRefresher) ListImportSources() ([]importer.ImportSourceSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]importer.ImportSourceSummary(nil), f.sources...), nil
+}
+
+func (f *managedSourceCounterRefresher) StartRefreshSources(key string) (string, error) {
+	f.mu.Lock()
+	err := f.startErr
+	id := f.job.ID
+	f.mu.Unlock()
+	f.starts.Add(1)
+	return id, err
+}
+
+func (f *managedSourceCounterRefresher) StartRefreshSourcesWithPolicy(key string, test204 *bool, sites []string) (string, error) {
+	f.mu.Lock()
+	f.test204 = test204 == nil || *test204
+	f.sites = append([]string(nil), sites...)
+	f.mu.Unlock()
+	return f.StartRefreshSources(key)
+}
+
+func TestApplyScheduleConfigStartsPeriodicRefreshWithoutImmediateFetch(t *testing.T) {
+	cfg := &config.Config{
+		SubscriptionRefresh: config.SubscriptionRefreshConfig{Enabled: false, Interval: 24 * time.Hour},
+	}
+	mgr := New(cfg, nil)
+	defer mgr.Stop()
+
+	refresher := &managedSourceCounterRefresher{
+		fakeSourceRefresher: fakeSourceRefresher{job: importer.SourceRefreshJob{ID: "job", Status: importer.SourceRefreshJobFinished, Passed: 3}},
+		sources:             []importer.ImportSourceSummary{{Key: "tag:dxf", TagPrefix: "dxf", Refreshable: true}},
+	}
+	mgr.SetSourceRefresher(refresher)
+
+	// Enable periodic auto-refresh with triggerNow=false and custom site-only policy.
+	mgr.ApplyScheduleConfig(nil, true, 40*time.Millisecond, false, []string{"google"}, false)
+
+	status := mgr.Status()
+	if !status.Enabled || status.NextRefresh.IsZero() {
+		t.Fatalf("status after enabling schedule = %#v, want Enabled=true and non-zero NextRefresh", status)
+	}
+	// Should NOT have triggered synchronously at t=0, but MUST fire on ticker.
+	deadline := time.Now().Add(time.Second)
+	for refresher.starts.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if refresher.starts.Load() == 0 {
+		t.Fatal("periodic auto-refresh never fired after ApplyScheduleConfig(..., triggerNow=false)")
+	}
+	refresher.mu.Lock()
+	got204, gotSites := refresher.test204, append([]string(nil), refresher.sites...)
+	refresher.mu.Unlock()
+	if got204 || len(gotSites) != 1 || gotSites[0] != "google" {
+		t.Fatalf("verification policy = test204:%v sites:%v, want false/[google]", got204, gotSites)
+	}
+
+	// Disabling auto-refresh must clear Enabled and NextRefresh and stop ticks.
+	mgr.ApplyScheduleConfig(nil, false, time.Hour, true, nil, false)
+	disabledStatus := mgr.Status()
+	if disabledStatus.Enabled || !disabledStatus.NextRefresh.IsZero() {
+		t.Fatalf("status after disabling = %#v, want Enabled=false and zero NextRefresh", disabledStatus)
+	}
+}
+
+func TestStartRunsWhenOnlyManagedSourcesExist(t *testing.T) {
+	cfg := &config.Config{
+		SubscriptionRefresh: config.SubscriptionRefreshConfig{Enabled: true, Interval: 40 * time.Millisecond},
+	}
+	mgr := New(cfg, nil)
+	defer mgr.Stop()
+
+	refresher := &managedSourceCounterRefresher{
+		fakeSourceRefresher: fakeSourceRefresher{job: importer.SourceRefreshJob{ID: "job", Status: importer.SourceRefreshJobFinished}},
+		sources:             []importer.ImportSourceSummary{{Key: "tag:dxf", TagPrefix: "dxf", Refreshable: true}},
+	}
+	mgr.SetSourceRefresher(refresher)
+	mgr.Start()
+
+	deadline := time.Now().Add(time.Second)
+	for refresher.starts.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if refresher.starts.Load() == 0 {
+		t.Fatal("Start() did not schedule periodic refresh when only managed sources exist")
+	}
+}
+
+func TestApplyScheduleConfigClearsSiteTargetsAndPicksUpLaterManagedSource(t *testing.T) {
+	cfg := &config.Config{
+		SubscriptionRefresh: config.SubscriptionRefreshConfig{
+			Enabled:     false,
+			Interval:    24 * time.Hour,
+			SiteTargets: []string{"google"},
+		},
+	}
+	mgr := New(cfg, nil)
+	defer mgr.Stop()
+
+	refresher := &managedSourceCounterRefresher{
+		fakeSourceRefresher: fakeSourceRefresher{
+			job:      importer.SourceRefreshJob{ID: "job", Status: importer.SourceRefreshJobFinished},
+			startErr: importer.ErrNoRefreshSources,
+		},
+	}
+	mgr.SetSourceRefresher(refresher)
+
+	// Enable auto-refresh while NO sources exist yet, and clear site_targets to nil (204-only).
+	mgr.ApplyScheduleConfig(nil, true, 30*time.Millisecond, true, nil, false)
+	if !mgr.Status().Enabled {
+		t.Fatal("expected scheduler to stay enabled even before sources are added")
+	}
+
+	// Simulate user importing a managed source later: scheduler must pick it up automatically.
+	refresher.mu.Lock()
+	refresher.startErr = nil
+	refresher.sources = []importer.ImportSourceSummary{{Key: "tag:later", TagPrefix: "later", Refreshable: true}}
+	refresher.mu.Unlock()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.Status().RefreshCount > 0 && refresher.starts.Load() > 0 {
+			refresher.mu.Lock()
+			got204 := refresher.test204
+			gotSites := append([]string(nil), refresher.sites...)
+			refresher.mu.Unlock()
+			if got204 && len(gotSites) == 0 {
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	refresher.mu.Lock()
+	defer refresher.mu.Unlock()
+	t.Fatalf("scheduler did not pick up later source with cleared site_targets: starts=%d test204=%v sites=%v",
+		refresher.starts.Load(), refresher.test204, refresher.sites)
+}

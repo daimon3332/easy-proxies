@@ -77,8 +77,15 @@ type SubscriptionRefresher interface {
 	UpdateConfigAndRefresh(urls []string, enabled bool, interval time.Duration) error
 }
 
+// SubscriptionScheduleUpdater hot-reloads scheduling and verification policy
+// without re-writing config.yaml from a stale config pointer.
+type SubscriptionScheduleUpdater interface {
+	ApplyScheduleConfig(urls []string, enabled bool, interval time.Duration, test204 bool, siteTargets []string, triggerNow bool)
+}
+
 // SubscriptionStatus represents subscription refresh status.
 type SubscriptionStatus struct {
+	Enabled       bool      `json:"enabled"`
 	LastRefresh   time.Time `json:"last_refresh"`
 	NextRefresh   time.Time `json:"next_refresh"`
 	NodeCount     int       `json:"node_count"`
@@ -105,6 +112,7 @@ type Server struct {
 	// Concurrency control
 	probeSem   *semaphore.Weighted
 	probeAllMu sync.Mutex
+	subOpMu    sync.Mutex // serializes subscription config persistence + scheduler updates
 
 	lifecycleCancel context.CancelFunc
 	cleanupDone     chan struct{}
@@ -1256,7 +1264,7 @@ func (s *Server) handleSubscriptionStatus(w http.ResponseWriter, r *http.Request
 
 	status := s.subRefresher.Status()
 	writeJSON(w, map[string]any{
-		"enabled":        true,
+		"enabled":        status.Enabled,
 		"last_refresh":   status.LastRefresh,
 		"next_refresh":   status.NextRefresh,
 		"node_count":     status.NodeCount,
@@ -1362,9 +1370,20 @@ func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request
 		}
 
 		// Parse interval
-		interval, err := time.ParseDuration(req.Interval)
-		if err != nil || interval < 5*time.Minute {
-			interval = 24 * time.Hour
+		interval := 24 * time.Hour
+		if rawInterval := strings.TrimSpace(req.Interval); rawInterval != "" {
+			parsed, parseErr := time.ParseDuration(rawInterval)
+			if parseErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				writeJSON(w, map[string]any{"error": "刷新间隔格式无效"})
+				return
+			}
+			if parsed < 5*time.Minute {
+				w.WriteHeader(http.StatusBadRequest)
+				writeJSON(w, map[string]any{"error": "自动刷新间隔不能少于 5 分钟"})
+				return
+			}
+			interval = parsed
 		}
 
 		// Clean URLs
@@ -1375,6 +1394,11 @@ func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request
 				cleanURLs = append(cleanURLs, u)
 			}
 		}
+
+		// Serialize config persistence and scheduler publication so concurrent
+		// subscription updates can never publish an older snapshot last.
+		s.subOpMu.Lock()
+		defer s.subOpMu.Unlock()
 
 		s.cfgMu.RLock()
 		currentTest204 := true
@@ -1417,10 +1441,15 @@ func (s *Server) handleSubscriptionConfig(w http.ResponseWriter, r *http.Request
 		s.cfgMu.Unlock()
 
 		refreshNow := req.Refresh == nil || *req.Refresh
-		// Hot-reload subscription manager asynchronously. The WebUI can poll
-		// status/jobs instead of blocking this settings request.
-		if refreshNow && s.subRefresher != nil {
-			s.subRefresher.UpdateConfig(cleanURLs, req.Enabled, interval)
+		// Always sync the scheduler with the updated URLs, interval, enabled flag,
+		// and verification policy; refreshNow only controls whether an immediate
+		// fetch is also triggered.
+		if s.subRefresher != nil {
+			if updater, ok := s.subRefresher.(SubscriptionScheduleUpdater); ok {
+				updater.ApplyScheduleConfig(cleanURLs, req.Enabled, interval, policy.Test204, policy.SiteTargets, refreshNow)
+			} else if refreshNow {
+				s.subRefresher.UpdateConfig(cleanURLs, req.Enabled, interval)
+			}
 		}
 
 		resp := map[string]any{
@@ -1470,12 +1499,18 @@ func (s *Server) handleSubscriptionDelete(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Serialize with other subscription config mutations.
+	s.subOpMu.Lock()
+	defer s.subOpMu.Unlock()
+
 	// 1. Drop the URL from cfg.Subscriptions and persist.
 	s.cfgMu.Lock()
 	found := false
 	var remaining []string
-	enabled := true
+	enabled := false
 	interval := 24 * time.Hour
+	test204 := true
+	var siteTargets []string
 	if s.cfgSrc != nil {
 		for _, u := range s.cfgSrc.Subscriptions {
 			if u == target {
@@ -1489,6 +1524,8 @@ func (s *Server) handleSubscriptionDelete(w http.ResponseWriter, r *http.Request
 		if s.cfgSrc.SubscriptionRefresh.Interval > 0 {
 			interval = s.cfgSrc.SubscriptionRefresh.Interval
 		}
+		test204 = s.cfgSrc.SubscriptionRefresh.Test204Enabled()
+		siteTargets = append([]string(nil), s.cfgSrc.SubscriptionRefresh.SiteTargets...)
 		if err := s.cfgSrc.SaveSettings(); err != nil {
 			s.cfgMu.Unlock()
 			w.WriteHeader(http.StatusInternalServerError)
@@ -1498,11 +1535,25 @@ func (s *Server) handleSubscriptionDelete(w http.ResponseWriter, r *http.Request
 	}
 	s.cfgMu.Unlock()
 
+	syncScheduler := func(triggerNow bool) {
+		if s.subRefresher == nil {
+			return
+		}
+		if updater, ok := s.subRefresher.(SubscriptionScheduleUpdater); ok {
+			updater.ApplyScheduleConfig(remaining, enabled, interval, test204, siteTargets, triggerNow)
+		} else {
+			_ = s.subRefresher.UpdateConfigAndRefresh(remaining, enabled, interval)
+		}
+	}
+
 	// 2. Purge managed nodes whose ImportSource matches the URL.
 	deleted := 0
 	if s.importSvc != nil {
 		n, err := s.importSvc.DeleteBySubscription(target)
 		if err != nil {
+			// Disk config already persisted `remaining`; keep scheduler aligned
+			// without kicking off a refresh on an error response.
+			syncScheduler(false)
 			w.WriteHeader(http.StatusInternalServerError)
 			writeJSON(w, map[string]any{"error": fmt.Sprintf("删除节点失败: %v", err)})
 			return
@@ -1510,11 +1561,8 @@ func (s *Server) handleSubscriptionDelete(w http.ResponseWriter, r *http.Request
 		deleted = n
 	}
 
-	// 3. Re-sync subscription manager so nodes.txt no longer contains the
-	//    removed URL's nodes.
-	if s.subRefresher != nil {
-		_ = s.subRefresher.UpdateConfigAndRefresh(remaining, enabled, interval)
-	}
+	// 3. Re-sync subscription scheduler without overwriting config.yaml.
+	syncScheduler(len(remaining) > 0)
 
 	writeJSON(w, map[string]any{
 		"message":         "订阅已删除",

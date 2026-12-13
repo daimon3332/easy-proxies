@@ -1,13 +1,18 @@
 package monitor
 
 import (
+	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"easy_proxies/internal/config"
 )
 
 func TestUpdateSettingsRejectsUnsupportedProbeTarget(t *testing.T) {
@@ -136,5 +141,104 @@ func TestWebUIKeepsImportChainSelectionAndExposesTagBindingActions(t *testing.T)
 		if !strings.Contains(page, required) {
 			t.Fatalf("WebUI missing Tag binding marker %q", required)
 		}
+	}
+}
+
+type fakeSubscriptionScheduleRefresher struct {
+	status      SubscriptionStatus
+	calls       int
+	urls        []string
+	enabled     bool
+	interval    time.Duration
+	test204     bool
+	siteTargets []string
+	triggerNow  bool
+}
+
+func (f *fakeSubscriptionScheduleRefresher) RefreshNow() error          { return nil }
+func (f *fakeSubscriptionScheduleRefresher) Status() SubscriptionStatus { return f.status }
+func (f *fakeSubscriptionScheduleRefresher) UpdateConfig([]string, bool, time.Duration) {
+}
+func (f *fakeSubscriptionScheduleRefresher) UpdateConfigAndRefresh([]string, bool, time.Duration) error {
+	return nil
+}
+func (f *fakeSubscriptionScheduleRefresher) ApplyScheduleConfig(urls []string, enabled bool, interval time.Duration, test204 bool, siteTargets []string, triggerNow bool) {
+	f.calls++
+	f.urls = append([]string(nil), urls...)
+	f.enabled = enabled
+	f.interval = interval
+	f.test204 = test204
+	f.siteTargets = append([]string(nil), siteTargets...)
+	f.triggerNow = triggerNow
+	f.status.Enabled = enabled
+}
+
+func TestHandleSubscriptionConfigUpdatesSchedulerWhenRefreshFalse(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.SetFilePath(filepath.Join(t.TempDir(), "config.yaml"))
+	if err := cfg.SaveFull(); err != nil {
+		t.Fatal(err)
+	}
+	refresher := &fakeSubscriptionScheduleRefresher{}
+	server := &Server{cfgSrc: cfg, subRefresher: refresher}
+
+	body := `{"subscriptions":["https://example.test/sub"],"enabled":true,"interval":"1h","refresh":false,"test_204":false,"site_targets":["google"]}`
+	rec := httptest.NewRecorder()
+	server.handleSubscriptionConfig(rec, httptest.NewRequest(http.MethodPut, "/api/subscription/config", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if refresher.calls != 1 || !refresher.enabled || refresher.interval != time.Hour || refresher.test204 || refresher.triggerNow || len(refresher.siteTargets) != 1 || refresher.siteTargets[0] != "google" {
+		t.Fatalf("scheduler update = %#v", refresher)
+	}
+
+	// Reject interval shorter than 5 minutes explicitly.
+	bad := httptest.NewRecorder()
+	server.handleSubscriptionConfig(bad, httptest.NewRequest(http.MethodPut, "/api/subscription/config", strings.NewReader(`{"enabled":true,"interval":"1m","refresh":false}`)))
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("short interval status=%d, want 400", bad.Code)
+	}
+
+	// Status endpoint must report scheduler's real enabled flag.
+	refresher.status.Enabled = false
+	statusRec := httptest.NewRecorder()
+	server.handleSubscriptionStatus(statusRec, httptest.NewRequest(http.MethodGet, "/api/subscription/status", nil))
+	if statusRec.Code != http.StatusOK || !strings.Contains(statusRec.Body.String(), `"enabled":false`) {
+		t.Fatalf("status=%d body=%s, want enabled:false", statusRec.Code, statusRec.Body.String())
+	}
+}
+
+type fakeSubDeleteFailImportSvc struct {
+	ImportService
+	deleteSubErr error
+}
+
+func (f *fakeSubDeleteFailImportSvc) DeleteBySubscription(string) (int, error) {
+	return 0, f.deleteSubErr
+}
+
+func TestSubscriptionDeleteSyncsSchedulerWhenNodeDeleteFails(t *testing.T) {
+	cfg := &config.Config{
+		Subscriptions: []string{"https://example.test/a", "https://example.test/b"},
+		SubscriptionRefresh: config.SubscriptionRefreshConfig{
+			Enabled:  true,
+			Interval: time.Hour,
+		},
+	}
+	cfg.SetFilePath(filepath.Join(t.TempDir(), "config.yaml"))
+	if err := cfg.SaveFull(); err != nil {
+		t.Fatal(err)
+	}
+	refresher := &fakeSubscriptionScheduleRefresher{}
+	importSvc := &fakeSubDeleteFailImportSvc{deleteSubErr: errors.New("reload failed")}
+	server := &Server{cfgSrc: cfg, subRefresher: refresher, importSvc: importSvc}
+
+	rec := httptest.NewRecorder()
+	server.handleSubscriptionDelete(rec, httptest.NewRequest(http.MethodPost, "/api/subscription/delete", strings.NewReader(`{"url":"https://example.test/a"}`)))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d, want 500", rec.Code)
+	}
+	if refresher.calls != 1 || refresher.triggerNow || len(refresher.urls) != 1 || refresher.urls[0] != "https://example.test/b" {
+		t.Fatalf("scheduler after failed node delete = %#v, want 1 call with remaining URL and triggerNow=false", refresher)
 	}
 }
